@@ -143,6 +143,9 @@ export async function agentChecks({ app, h, mode, doubles, database, generationS
     'agent.uninstall',
     'agent.skill-install',
     'agent.skill-uninstall',
+    'agent.mcp-install',
+    'agent.mcp-uninstall',
+    'agent.mcp-config',
   ]) {
     const result = await cli(name);
     await h.check(
@@ -170,8 +173,14 @@ export async function agentChecks({ app, h, mode, doubles, database, generationS
   const setupRoot = path.join(mode.root, 'agent-install');
   const claudeRoot = path.join(setupRoot, 'home', '.claude');
   const codexSkill = path.join(setupRoot, 'home', '.codex', 'skills', 'nai-studio', 'SKILL.md');
+  const agyRoot = path.join(setupRoot, 'home', '.gemini', 'config');
   await fs.mkdir(claudeRoot, { recursive: true });
   await fs.mkdir(path.join(setupRoot, 'home', '.dsh'), { recursive: true });
+  await fs.mkdir(agyRoot, { recursive: true });
+  await fs.writeFile(
+    path.join(agyRoot, 'mcp_config.json'),
+    JSON.stringify({ mcpServers: { existing: { serverUrl: 'http://127.0.0.1:1/mcp' } } }, null, 2),
+  );
   await fs.mkdir(path.dirname(codexSkill), { recursive: true });
   await fs.writeFile(codexSkill, 'synthetic old skill');
   const row = (title) =>
@@ -249,6 +258,7 @@ export async function agentChecks({ app, h, mode, doubles, database, generationS
     ['claude', 'Claude Code', '安装'],
     ['codex', 'Codex', '更新'],
     ['dsh', 'DSH', '安装'],
+    ['antigravity', 'Antigravity', '安装'],
   ]) {
     await h.click(action, row(title));
     await h.wait(`(${row(title)}).textContent.includes('已安装，在新会话中生效')`);
@@ -275,6 +285,91 @@ export async function agentChecks({ app, h, mode, doubles, database, generationS
       async () => (await setupState()).skills[target].state === 'missing',
     );
   }
+  await h.click('安装', row('Antigravity MCP'));
+  await h.wait(`(${row('Antigravity MCP')}).textContent.includes('已配置')`);
+  await h.check(
+    'Antigravity MCP 写入隔离配置并保留其他服务，且真实 MCP 进程可连通应用',
+    async () => {
+      const info = (await setupState()).mcp.antigravity;
+      if (info.state !== 'installed' || !info.path.startsWith(setupRoot)) return false;
+      const config = JSON.parse(await fs.readFile(info.path, 'utf8'));
+      if (config.mcpServers.existing?.serverUrl !== 'http://127.0.0.1:1/mcp') return false;
+      const entry = config.mcpServers['nai-studio'];
+      const responses = await new Promise((resolve, reject) => {
+        const child = spawn(entry.command, entry.args, {
+          env: {
+            ...process.env,
+            ...entry.env,
+            NAI_STUDIO_USER_DATA: userData,
+            NAI_STUDIO_NO_LAUNCH: '1',
+          },
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: false,
+        });
+        let stdout = '',
+          stderr = '';
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk;
+        });
+        const timer = setTimeout(() => {
+          child.kill();
+          reject(Error('MCP acceptance timeout'));
+        }, 20000);
+        child.once('error', (error) => {
+          clearTimeout(timer);
+          reject(error);
+        });
+        child.once('close', (code) => {
+          clearTimeout(timer);
+          if (code !== 0) reject(Error(`MCP exit ${code}: ${stderr}\n${stdout}`));
+          else
+            resolve(
+              stdout
+                .trim()
+                .split('\n')
+                .map((line) => JSON.parse(line)),
+            );
+        });
+        for (const req of [
+          {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: '2025-03-26' },
+          },
+          { jsonrpc: '2.0', method: 'notifications/initialized' },
+          {
+            jsonrpc: '2.0',
+            id: 2,
+            method: 'tools/call',
+            params: { name: 'app_status', arguments: {} },
+          },
+        ]) {
+          child.stdin.write(JSON.stringify(req) + '\n');
+        }
+        child.stdin.end();
+      });
+      const payload = JSON.parse(responses[1].result.content[0].text);
+      return payload.ok && payload.data.version === app.getVersion();
+    },
+  );
+  await h.click('卸载', row('Antigravity MCP'));
+  await h.wait(`(${row('Antigravity MCP')}).textContent.includes('尚未写入 MCP 配置')`);
+  await h.check('Antigravity MCP 卸载仅移除 nai-studio 并保留已有配置', async () => {
+    const info = (await setupState()).mcp.antigravity;
+    const config = JSON.parse(await fs.readFile(info.path, 'utf8'));
+    return (
+      info.state === 'missing' &&
+      !config.mcpServers['nai-studio'] &&
+      config.mcpServers.existing?.serverUrl === 'http://127.0.0.1:1/mcp'
+    );
+  });
   await h.click('卸载', row('命令行工具'));
   await h.wait(
     `(${row('命令行工具')}).textContent.includes('安装')&&!(${row('命令行工具')}).textContent.includes('重新安装')`,

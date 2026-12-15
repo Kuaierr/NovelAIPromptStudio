@@ -184,10 +184,19 @@ export async function installCommandRuntime(options) {
   handlers['agent.setup'] = () => setupResult(setup.status);
   handlers['agent.install'] = () => setupResult(setup.install);
   handlers['agent.uninstall'] = () => setupResult(setup.uninstall);
-  handlers['agent.skill-install'] = (/** @type {{target:'claude'|'codex'|'dsh'}} */ { target }) =>
-    setupResult(() => setup.installSkill(target));
-  handlers['agent.skill-uninstall'] = (/** @type {{target:'claude'|'codex'|'dsh'}} */ { target }) =>
-    setupResult(() => setup.uninstallSkill(target));
+  handlers['agent.skill-install'] = (
+    /** @type {{target:import('../../src/shared/commands').AgentSkillTarget}} */ { target },
+  ) => setupResult(() => setup.installSkill(target));
+  handlers['agent.skill-uninstall'] = (
+    /** @type {{target:import('../../src/shared/commands').AgentSkillTarget}} */ { target },
+  ) => setupResult(() => setup.uninstallSkill(target));
+  handlers['agent.mcp-install'] = (
+    /** @type {{target:import('../../src/shared/commands').AgentMcpTarget}} */ { target },
+  ) => setupResult(() => setup.installMcp(target));
+  handlers['agent.mcp-uninstall'] = (
+    /** @type {{target:import('../../src/shared/commands').AgentMcpTarget}} */ { target },
+  ) => setupResult(() => setup.uninstallMcp(target));
+  handlers['agent.mcp-config'] = () => setupResult(async () => ({ text: await setup.mcpConfig() }));
   handlers['agent.skill'] = () => setupResult(async () => ({ text: await setup.skill() }));
   handlers['agent.reveal'] = () =>
     setupResult(async () => {

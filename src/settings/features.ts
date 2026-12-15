@@ -340,9 +340,9 @@ export const FEATURES: { group: string; items: Feature[] }[] = [
     items: [
       {
         name: 'Agent',
-        text: '安装技能后，Claude Code、Codex 等 Agent 可读取图片、整理图片库、添加生成任务',
+        text: '安装技能或配置 MCP 服务后，Claude Code、Codex、DSH、Antigravity 等 Agent 可读取图片、整理图片库、添加生成任务',
         go: 'settings:agent',
-        where: '设置 · Agent · Agent 技能',
+        where: '设置 · Agent · Agent 技能 / MCP 服务',
         point: { id: 'agent' },
       },
       {

@@ -510,15 +510,26 @@ export const commandRegistry = {
   'agent.install': { fields: {}, uiOnly: true },
   'agent.skill': { fields: {}, uiOnly: true },
   'agent.skill-install': {
-    fields: { target: 'claude|codex|dsh' },
+    fields: { target: 'claude|codex|dsh|antigravity' },
     required: ['target'],
     uiOnly: true,
   },
   'agent.skill-uninstall': {
-    fields: { target: 'claude|codex|dsh' },
+    fields: { target: 'claude|codex|dsh|antigravity' },
     required: ['target'],
     uiOnly: true,
   },
+  'agent.mcp-install': {
+    fields: { target: 'antigravity' },
+    required: ['target'],
+    uiOnly: true,
+  },
+  'agent.mcp-uninstall': {
+    fields: { target: 'antigravity' },
+    required: ['target'],
+    uiOnly: true,
+  },
+  'agent.mcp-config': { fields: {}, uiOnly: true },
   'agent.uninstall': { fields: {}, uiOnly: true },
   'agent.reveal': { fields: {}, uiOnly: true },
   'image.copy': { fields: { id: 'string', path: 'string' }, uiOnly: true },

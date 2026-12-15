@@ -13,6 +13,7 @@
     "benchmark:data-layer": "node scripts/benchmark-data-layer.mjs",
     "benchmark:library": "node scripts/benchmark-library.mjs",
     "preview": "node preview/start.mjs",
+    "mcp": "node agent/mcp.mjs",
     "dev": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && electron . --dev\"",
     "dev:demo": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && electron . --dev --profile=demo\"",
     "build": "vite build",

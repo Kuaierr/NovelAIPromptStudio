@@ -1319,11 +1319,31 @@ export function createPreviewHandlers({
       state: 'missing',
       path: path.join(dataDirectory, 'home', '.dsh', 'skills', 'nai-studio', 'SKILL.md'),
     },
+    antigravity: {
+      state: 'missing',
+      path: path.join(
+        dataDirectory,
+        'home',
+        '.gemini',
+        'config',
+        'skills',
+        'nai-studio',
+        'SKILL.md',
+      ),
+    },
+  };
+  const agentMcp = {
+    antigravity: {
+      state: 'missing',
+      path: path.join(dataDirectory, 'home', '.gemini', 'config', 'mcp_config.json'),
+      serverName: 'nai-studio',
+    },
   };
   const agentStatus = () => ({
     ok: true,
     installed: agentInstalled,
     skills: structuredClone(agentSkills),
+    mcp: structuredClone(agentMcp),
     path: path.join(dataDirectory, 'bin', 'nai-studio'),
     onPath: agentInstalled,
     skillPath: path.join(dataDirectory, 'agent', 'SKILL.md'),
@@ -1340,11 +1360,36 @@ export function createPreviewHandlers({
   });
   for (const action of ['install', 'uninstall']) {
     registerCommand(`agent.skill-${action}`, ({ target }) => {
-      if (!['claude', 'codex', 'dsh'].includes(target)) throw Error('Invalid skill target');
+      if (!['claude', 'codex', 'dsh', 'antigravity'].includes(target))
+        throw Error('Invalid skill target');
       agentSkills[target].state = action === 'install' ? 'installed' : 'missing';
       return { ok: true, skills: structuredClone(agentSkills) };
     });
   }
+  for (const action of ['install', 'uninstall']) {
+    registerCommand(`agent.mcp-${action}`, ({ target }) => {
+      if (target !== 'antigravity') throw Error('Invalid MCP target');
+      agentMcp[target].state = action === 'install' ? 'installed' : 'missing';
+      return { ok: true, mcp: structuredClone(agentMcp) };
+    });
+  }
+  registerCommand('agent.mcp-config', () => ({
+    ok: true,
+    text:
+      JSON.stringify(
+        {
+          mcpServers: {
+            'nai-studio': {
+              command: process.execPath,
+              args: [path.join(dataDirectory, 'agent-tool', 'agent', 'mcp.mjs')],
+              env: { ELECTRON_RUN_AS_NODE: '1' },
+            },
+          },
+        },
+        null,
+        2,
+      ) + '\n',
+  }));
   registerCommand('agent.skill', () => ({
     ok: true,
     text: '# 预览 Agent\n使用场景面板模拟 Agent 修改提示词和排队生成。',

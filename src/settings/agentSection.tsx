@@ -3,7 +3,7 @@ import { Icon } from '../kit/controls';
 import { useNotifications } from '../kit/toast';
 import { writeClipboardText } from '../lib/clipboard';
 import { invokeUI } from '../lib/commands';
-import type { AgentSkills } from '../shared/commands';
+import type { AgentMcp, AgentMcpTarget, AgentSkills } from '../shared/commands';
 import { useGeneration } from '../state/generation';
 import { GenerationPreferences } from './accountSection';
 import { Row, SetPage, errorText } from './parts';
@@ -18,6 +18,7 @@ export type AgentSetup = {
   platform: string;
   pathFailed?: boolean;
   skills?: AgentSkills;
+  mcp?: AgentMcp;
 };
 type SkillTarget = keyof AgentSkills;
 /** 能一键装技能的 Agent，按这个顺序列出 */
@@ -25,6 +26,10 @@ const SKILL_TARGETS: Record<SkillTarget, string> = {
   claude: 'Claude Code',
   codex: 'Codex',
   dsh: 'DSH',
+  antigravity: 'Antigravity',
+};
+const MCP_TARGETS: Record<AgentMcpTarget, string> = {
+  antigravity: 'Antigravity MCP',
 };
 
 export function Agent() {
@@ -69,7 +74,7 @@ export function Agent() {
       setCliBusy('');
     }
   };
-  // 把技能装进 Claude Code、Codex 或 DSH（DeepSeek，用户 11-03）的全局技能目录
+  // 把技能装进 Claude Code、Codex、DSH 或 Antigravity 的全局技能目录
   const [skillBusy, setSkillBusy] = useState('');
   const installSkill = async (target: SkillTarget, remove = false) => {
     const name = SKILL_TARGETS[target];
@@ -88,6 +93,36 @@ export function Agent() {
       notify({ text: `${remove ? '卸载' : '安装'}技能失败：${errorText(e)}`, tone: 'error' });
     } finally {
       setSkillBusy('');
+    }
+  };
+  const [mcpBusy, setMcpBusy] = useState('');
+  const installMcp = async (target: AgentMcpTarget, remove = false) => {
+    const name = MCP_TARGETS[target];
+    setMcpBusy(`${target}:${remove ? 'remove' : 'add'}`);
+    try {
+      const r = await invokeUI(remove ? 'agent.mcp-uninstall' : 'agent.mcp-install', {
+        target,
+      });
+      if (!r.ok) throw Error(r.error);
+      setSetup((cur) => (cur ? { ...cur, mcp: r.mcp } : cur));
+      notify({
+        text: remove ? `已从 ${name} 中移除配置` : `已配置 ${name}，重启或刷新 MCP 后生效`,
+        tone: 'success',
+      });
+    } catch (e) {
+      notify({ text: `${remove ? '移除' : '配置'} MCP 失败：${errorText(e)}`, tone: 'error' });
+    } finally {
+      setMcpBusy('');
+    }
+  };
+  const copyMcpConfig = async () => {
+    try {
+      const r = await invokeUI('agent.mcp-config', {});
+      if (!r.ok) throw Error(r.error);
+      await writeClipboardText(r.text);
+      notify({ text: '已复制 MCP 配置', tone: 'success' });
+    } catch (e) {
+      notify({ text: `复制失败：${errorText(e)}`, tone: 'error' });
     }
   };
   const copySkill = async () => {
@@ -131,7 +166,7 @@ export function Agent() {
   return (
     <SetPage
       title="Agent"
-      desc="让你的 Agent（如 Claude Code、Codex、DSH）通过命令行使用本软件：读取提示词、修改工作台、搜索图片库、添加生成任务"
+      desc="让你的 Agent（如 Claude Code、Codex、DSH、Antigravity）通过命令行或 MCP 使用本软件：读取提示词、修改工作台、搜索图片库、添加生成任务"
     >
       <Fail>{error}</Fail>
       <Row title="命令行工具" help={help}>
@@ -234,6 +269,75 @@ export function Agent() {
                   {skillBusy === `${target}:add` && <Icon name="loader-4-line" />}
                   {state === 'missing' ? '安装' : state === 'outdated' ? '更新' : '重新安装'}
                 </button>
+              </span>
+            )}
+          </Row>
+        );
+      })}
+      <Row
+        title="MCP 服务"
+        help="通过本机 stdio MCP 暴露与命令行一致的 99 项工具。写入 Antigravity 全局配置时仅管理 nai-studio 一项，不影响其他 MCP 服务"
+      >
+        <span className="row">
+          <button className="btn quiet sm" onClick={() => void copyMcpConfig()}>
+            复制配置
+          </button>
+        </span>
+      </Row>
+      {(Object.keys(MCP_TARGETS) as AgentMcpTarget[]).map((target) => {
+        const info = setup?.mcp?.[target];
+        const name = MCP_TARGETS[target];
+        const state = info?.state;
+        return (
+          <Row
+            key={`mcp:${target}`}
+            className="set-sub"
+            title={name}
+            help={
+              !info
+                ? '正在检查…'
+                : state === 'unavailable'
+                  ? '未在本机找到 Antigravity 配置目录'
+                  : info.error
+                    ? [
+                        <span className="warn-t">{info.error}</span>,
+                        <span className="path selectable">{info.path}</span>,
+                      ]
+                    : state === 'missing'
+                      ? '尚未写入 MCP 配置'
+                      : state === 'outdated'
+                        ? [
+                            'MCP 配置已有更新，请点击「更新」',
+                            <span className="path selectable">{info.path}</span>,
+                          ]
+                        : [
+                            '已配置，刷新或重新打开 Antigravity 后生效',
+                            <span className="path selectable">{info.path}</span>,
+                          ]
+            }
+          >
+            {info && state !== 'unavailable' && (
+              <span className="row set-nowrap">
+                {state !== 'missing' && !info.error && (
+                  <button
+                    className={`btn quiet sm ${mcpBusy === `${target}:remove` ? 'loading' : ''}`}
+                    disabled={!!mcpBusy}
+                    onClick={() => void installMcp(target, true)}
+                  >
+                    {mcpBusy === `${target}:remove` && <Icon name="loader-4-line" />}
+                    卸载
+                  </button>
+                )}
+                {!info.error && (
+                  <button
+                    className={`btn sm ${state === 'installed' ? 'quiet' : ''} ${mcpBusy === `${target}:add` ? 'loading' : ''}`}
+                    disabled={!!mcpBusy}
+                    onClick={() => void installMcp(target)}
+                  >
+                    {mcpBusy === `${target}:add` && <Icon name="loader-4-line" />}
+                    {state === 'missing' ? '安装' : state === 'outdated' ? '更新' : '重新安装'}
+                  </button>
+                )}
               </span>
             )}
           </Row>

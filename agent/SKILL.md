@@ -2,12 +2,15 @@
 name: nai-studio
 metadata:
   version: "2026.12.02"
-description: 通过本机 nai-studio 命令读取 NovelAI 图片和提示词，编辑 NovelAI Prompt Studio 工作台草稿，搜索和整理图片库，修改翻译词典并排队生成图片。用于用户已经授权的本地图片与提示词工作，不用于修改设置或访问密钥。
+description: 通过本机 nai-studio 命令或 MCP 工具读取 NovelAI 图片和提示词，编辑 NovelAI Prompt Studio 工作台草稿，搜索和整理图片库，修改翻译词典并排队生成图片。用于用户已经授权的本地图片与提示词工作，不用于修改设置或访问密钥。
 ---
 
 # NovelAI Prompt Studio
 
-先运行 `nai-studio app.status`，再按用户的任务读取内容。软件没开时，命令行会打开软件窗口。`nai-studio help` 返回当前版本支持的命令及输入字段。
+支持通过 **MCP 服务（如 Antigravity）** 或 **本机命令行（`nai-studio`）** 调用同一套本机能力。软件没开时，命令行与 MCP 服务都会自动打开软件窗口。
+
+- **MCP 调用（优先）**：若当前环境已连接 `nai-studio` MCP 服务，直接调用对应工具即可。工具名将命令中的 `.` 和 `-` 替换为 `_`（例如 `app.status` → `app_status`、`workbench.save-to-library` → `workbench_save_to_library`、`generate.estimate-inpaint` → `generate_estimate_inpaint`），参数对象与下方 `--json` 示例完全一致；可调用 `help` 工具查看当前版本支持的全部命令与输入字段，或读取 `nai-studio://skill` 资源。
+- **命令行调用**：先运行 `nai-studio app.status`，再按用户的任务读取内容。`nai-studio help` 返回当前版本支持的命令及输入字段。
 
 所有输出都是 JSON。成功为 `{"ok":true,"data":...}`，退出码 0；错误为 `{"ok":false,"error":{"code":"...","message":"..."}}`，退出码 1。按 `code` 判断错误，不解析中文提示。命令只连接本机软件，不直接打开数据库或修改保存文件。
 
@@ -87,7 +90,7 @@ nai-studio dictionary.set-many --json '{"entries":[{"tag":"blue hair","translati
 
 可以读取图片里的提示词和参数、工作台草稿、图片库与词典；可以编辑草稿、导入图片、存入图片库、起名、修改普通收藏集和词典。可以给素材和 Vibe 改名、移入素材回收站或恢复。用 `library.restore` 从图片库回收站恢复图片，用 `collection.create` 新建收藏集，用 `collection.update` 改名或修改智能收藏集的筛选规则。可以估算费用、排队生成、查询生成结果、切换版本、改分支名及从图片打开新作品。能发起放大、增强、变体、扩图、局部重绘（花钱的照样待确认）。
 
-不能永久删除图片或素材、清空图片库或素材回收站、删除收藏集、修改设置、读取或修改密钥、确认待确认任务（暂停、继续、取消与停止生成队列需用户在「设置 → Agent」开启「允许 Agent 管理队列」）。不要通过其他文件、旧接口或数据库绕过这些边界。安装命令行工具由用户在软件的“设置 → Agent”中完成；技能不自动更改系统或账号设置。
+不能永久删除图片或素材、清空图片库或素材回收站、删除收藏集、修改设置、读取或修改密钥、确认待确认任务（暂停、继续、取消与停止生成队列需用户在「设置 → Agent」开启「允许 Agent 管理队列」）。不要通过其他文件、旧接口或数据库绕过这些边界。安装命令行工具、MCP 服务与技能由用户在软件的“设置 → Agent”中完成；技能不自动更改系统或账号设置。
 
 ## 生成与版本
 

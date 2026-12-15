@@ -172,15 +172,28 @@ export type CommandEvent =
   | { type: 'tray-menu-open' };
 /**
  * 技能在某个 Agent 里的情况：installed 已装且和软件里的一样；outdated 已装但和软件里的不一样（软件升级后）；
- * missing 这个 Agent 装了但还没有技能；unavailable 这台电脑上没找到这个 Agent（没有 ~/.claude、~/.codex 或 ~/.dsh）。
+ * missing 这个 Agent 装了但还没有技能；unavailable 这台电脑上没找到这个 Agent（没有 ~/.claude、~/.codex、~/.dsh 或 ~/.gemini/config）。
  */
 export type AgentSkillState = 'installed' | 'outdated' | 'missing' | 'unavailable';
+export type AgentSkillTarget = 'claude' | 'codex' | 'dsh' | 'antigravity';
+export type AgentMcpTarget = 'antigravity';
+export type AgentMcpState = 'installed' | 'outdated' | 'missing' | 'unavailable';
 /** 设置里可以复制的已保存密钥（secret.copy，只限界面） */
 export type SecretKind = 'novelai-token' | 'relay-key' | 'ai-api-key';
 export interface AgentSkills {
   claude: { state: AgentSkillState; path: string };
   codex: { state: AgentSkillState; path: string };
   dsh: { state: AgentSkillState; path: string };
+  antigravity: { state: AgentSkillState; path: string };
+}
+export interface AgentMcpEntry {
+  state: AgentMcpState;
+  path: string;
+  serverName: string;
+  error?: string;
+}
+export interface AgentMcp {
+  antigravity: AgentMcpEntry;
 }
 export interface CommandDefinitions {
   'material.pool.create': {
@@ -693,6 +706,8 @@ export interface CommandDefinitions {
       platform: string;
       /** 技能装到各个 Agent 的全局技能目录的情况 */
       skills?: AgentSkills;
+      /** MCP 服务写入各个 Agent 配置的情况 */
+      mcp?: AgentMcp;
     }>;
   };
   /**
@@ -708,17 +723,33 @@ export interface CommandDefinitions {
       skillPath: string;
       platform: string;
       skills?: AgentSkills;
+      mcp?: AgentMcp;
     }>;
   };
-  /** 从 Claude Code 或 Codex 里删掉这个技能（只删 skills/nai-studio 这一个文件夹） */
+  /** 从 Claude Code、Codex、DSH 或 Antigravity 里删掉这个技能（只删 skills/nai-studio 这一个文件夹） */
   'agent.skill-uninstall': {
-    input: { target: 'claude' | 'codex' | 'dsh' };
+    input: { target: AgentSkillTarget };
     output: IPC.Result<{ skills: AgentSkills }>;
   };
-  /** 把技能装进 Claude Code（~/.claude/skills/nai-studio）或 Codex（~/.codex/skills/nai-studio），已有的直接覆盖 */
+  /** 把技能装进 Claude Code、Codex、DSH 或 Antigravity 的全局技能目录，已有的直接覆盖 */
   'agent.skill-install': {
-    input: { target: 'claude' | 'codex' | 'dsh' };
+    input: { target: AgentSkillTarget };
     output: IPC.Result<{ skills: AgentSkills }>;
+  };
+  /** 把本机 MCP 服务写入目标 Agent（如 Antigravity 的 mcp_config.json），不改动其他 MCP 配置 */
+  'agent.mcp-install': {
+    input: { target: AgentMcpTarget };
+    output: IPC.Result<{ mcp: AgentMcp }>;
+  };
+  /** 从目标 Agent 的 MCP 配置中移除 nai-studio 一项，不改动其他 MCP 配置 */
+  'agent.mcp-uninstall': {
+    input: { target: AgentMcpTarget };
+    output: IPC.Result<{ mcp: AgentMcp }>;
+  };
+  /** 生成并确保可用的 MCP 配置 JSON 片段（用于复制到 Antigravity 或其他 MCP 客户端） */
+  'agent.mcp-config': {
+    input: Record<string, never>;
+    output: IPC.Result<{ text: string }>;
   };
   'agent.install': {
     input: Record<string, never>;
@@ -730,6 +761,7 @@ export interface CommandDefinitions {
       platform: string;
       pathFailed?: boolean;
       skills?: AgentSkills;
+      mcp?: AgentMcp;
     }>;
   };
   'agent.skill': { input: Record<string, never>; output: IPC.Result<{ text: string }> };

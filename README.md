@@ -34,7 +34,7 @@
 | 拖进来、粘贴或打开文件，识别 V4、V4.5、V5 | 提示词按块显示，也能像网页一样直接改文字 | 从这张图的参数出发，生成前就知道花多少 | 生成的图自动进图片库，一个作品一组 |
 | 分开自己写的和 NovelAI 自动加的 | 五万多条内置中文译文，离线翻译和分类 | 排队、随机池、局部重绘、扩图、导演工具 | 搜索、筛选、收藏集，导出分享原图 |
 
-**人和 Agent 两个入口。** 每项能力都是一条命令：你在界面里用，Claude Code、Codex 这类 Agent 通过命令行工具 `nai-studio` 用同一套。Agent 发起的生成默认要你确认后才发出。
+**人和 Agent 两个入口。** 每项能力都是一条命令：你在界面里用，Claude Code、Codex、DSH、Antigravity 这类 Agent 通过命令行工具 `nai-studio` 或本机 MCP 服务用同一套。Agent 发起的生成默认要你确认后才发出。
 
 ## 用它做的图
 
@@ -84,12 +84,14 @@
 
 ![Agent 待确认：Agent 排好的生成任务，确认后才发出](./doc/screenshots/readme-agent.webp)
 
-在"设置 → Agent"里安装命令行工具和配套技能，Agent 就能读提示词、改草稿、整理图片库、排队生成。花钱的操作进"待确认"，你点了才发出；永久删除、改设置、读密钥这些它做不了。
+在"设置 → Agent"里安装命令行工具、配置 Antigravity MCP 服务和配套技能，Agent 就能读提示词、改草稿、整理图片库、排队生成。花钱的操作进"待确认"，你点了才发出；永久删除、改设置、读密钥这些它做不了。
 
 ```sh
 nai-studio workbench.list
 nai-studio library.search --json '{"query":"rain","limit":20}'
 ```
+
+如果你使用 **Antigravity**：在"设置 → Agent"里一键安装 **Antigravity 技能** 与 **Antigravity MCP**（自动写入 `~/.gemini/config/skills/nai-studio/SKILL.md` 与 `~/.gemini/config/mcp_config.json`，不改动其他 MCP 服务），或从源码目录运行 `npm run mcp`（`node agent/mcp.mjs`）启动本机 stdio MCP 服务。
 
 ## 快速开始
 
