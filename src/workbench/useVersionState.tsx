@@ -19,7 +19,7 @@ import { applyRedrawPrompt, isRedraw, promptOf } from './versionHelpers';
 import { applyRandom } from './RandomBlock';
 import { nsfwMenu } from '../kit/blur';
 import { imageFileMenu } from '../kit/imageFiles';
-import { createVersionTree } from '../lib/versionTree';
+import { ancestorFolderIds, createVersionTree, type VersionFilterMode } from '../lib/versionTree';
 import type { BlurImage } from '../kit/blur';
 
 /** 悬停在缩略图上：看大图（11-01）。path 不给时按 id 读原图 */
@@ -35,11 +35,20 @@ export type PeekImage = {
 };
 // 每一版的缩略图收没收起来，按版本记住（11-01）
 const FOLD_KEY = 'nps:version-folded';
-const readFolded = () => {
+// 目录树里每个分支目录夹的折叠状态，按目录起点版本记住
+const FOLDER_FOLD_KEY = 'nps:version-tree-collapsed';
+const readIdSet = (key: string) => {
   try {
-    return new Set<string>(JSON.parse(localStorage.getItem(FOLD_KEY) || '[]'));
+    return new Set<string>(JSON.parse(localStorage.getItem(key) || '[]'));
   } catch {
     return new Set<string>();
+  }
+};
+const writeIdSet = (key: string, next: Set<string>) => {
+  try {
+    localStorage.setItem(key, JSON.stringify([...next].slice(-2000)));
+  } catch {
+    // 存不了就只在这次打开时有效
   }
 };
 type Loaded = {
@@ -76,7 +85,7 @@ export function useVersionState({
     key: 'versions',
     edge: 'right',
     min: () => ms('--versions-w'),
-    max: () => ms('--popover-w'),
+    max: () => ms('--popover-w-wide'),
     def: () => ms('--versions-w'),
     storage: 'nps.versions-width',
     label: '版本栏宽度',
@@ -96,7 +105,7 @@ export function useVersionState({
   const { versions, origin, derived } = loaded;
   const stale = loaded.tab !== tab.id;
   const [open, setOpen] = useState<string[]>([]);
-  const [left, setLeft] = useState('');
+  const [filterMode, setFilterMode] = useState<VersionFilterMode>('all');
   const [refresh, setRefresh] = useState(0);
   const [peek, setPeek] = useState<{
     key: string;
@@ -105,20 +114,25 @@ export function useVersionState({
     against: string;
     img?: PeekImage;
   } | null>(null);
-  const [folded, setFolded] = useState(readFolded);
+  const [folded, setFolded] = useState(() => readIdSet(FOLD_KEY));
   const saveFolded = (next: Set<string>) => {
     setFolded(next);
-    try {
-      // 只留最近的一些，免得越存越多
-      localStorage.setItem(FOLD_KEY, JSON.stringify([...next].slice(-2000)));
-    } catch {
-      // 存不了就只在这次打开时有效
-    }
+    writeIdSet(FOLD_KEY, next);
   };
   const toggleFold = (id: string) => {
     const next = new Set(folded);
     if (!next.delete(id)) next.add(id);
     saveFolded(next);
+  };
+  const [collapsedFolders, setCollapsedFolders] = useState(() => readIdSet(FOLDER_FOLD_KEY));
+  const saveCollapsedFolders = (next: Set<string>) => {
+    setCollapsedFolders(next);
+    writeIdSet(FOLDER_FOLD_KEY, next);
+  };
+  const toggleFolder = (folderId: string) => {
+    const next = new Set(collapsedFolders);
+    if (!next.delete(folderId)) next.add(folderId);
+    saveCollapsedFolders(next);
   };
   const [menu, setMenu] = useState<{ at: [number, number]; items: MenuEntry[] } | null>(null);
   const [rename, setRename] = useState<{ v: WorkVersion; anchor: string; text: string } | null>(
@@ -134,6 +148,21 @@ export function useVersionState({
   useEffect(() => () => clearTimeout(peekTimer.current), []);
   const current = versions.find((v) => v.id === tab.versionId) || versions[0];
   const tree = useMemo(() => createVersionTree(versions), [versions]);
+  const prevCurrentRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const nextId = current?.id;
+    if (!nextId || prevCurrentRef.current === nextId) return;
+    prevCurrentRef.current = nextId;
+    const needed = ancestorFolderIds(versions, tree, nextId);
+    if (!needed.length) return;
+    setCollapsedFolders((prev) => {
+      if (!needed.some((id) => prev.has(id))) return prev;
+      const next = new Set(prev);
+      for (const id of needed) next.delete(id);
+      writeIdSet(FOLDER_FOLD_KEY, next);
+      return next;
+    });
+  }, [current?.id, versions, tree]);
   const kids = (id: string) => tree.children.get(id) || [];
   const subtree = (v: WorkVersion) => tree.descendants.get(v.id) || [v];
   const lastInSubtree = (v: WorkVersion) => tree.last.get(v.id) ?? -1;
@@ -169,7 +198,6 @@ export function useVersionState({
   const go = async (v: WorkVersion, imageId?: string) => {
     try {
       await before?.();
-      if (current && v.branchId !== current.branchId) setLeft(current.branchId);
       await invokeUI('version.open', { tabId: tab.id, versionId: v.id, imageId });
     } catch (e) {
       notify({ text: (e as Error).message, tone: 'error' });
@@ -488,6 +516,11 @@ export function useVersionState({
     folded,
     toggleFold,
     saveFolded,
+    collapsedFolders,
+    toggleFolder,
+    saveCollapsedFolders,
+    filterMode,
+    setFilterMode,
     tree,
     name,
     delta,
@@ -497,7 +530,6 @@ export function useVersionState({
     pending,
     subtree,
     lastInSubtree,
-    left,
     col,
     rz,
     scroll,

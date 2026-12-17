@@ -385,8 +385,15 @@ async function runGenerationChecks({
     '分支生成完成并保留分叉结果',
   );
   await check(
-    '旧版生成分出固定编号分支并显示分叉行',
-    'document.querySelector(".versions .br-head")?.textContent.includes("分支 1")&&!!document.querySelector(".ver.fork")',
+    '旧版生成分出固定编号分支并按主线置顶的目录树展示',
+    `(()=>{
+      const dirs=[...document.querySelectorAll('.versions [data-branch-folder]')];
+      return document.querySelector('.versions .br-head')?.textContent.includes('分支 1') &&
+        dirs.length>=2 &&
+        dirs[0].textContent.includes('主线') &&
+        dirs[1].textContent.includes('分支 1') &&
+        !!document.querySelector('.versions .ver-root .ver-role');
+    })()`,
   );
   await e(
     `document.querySelector('.versions .br-head').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:80,clientY:120}))`,
@@ -396,11 +403,29 @@ async function runGenerationChecks({
   await input('[aria-label="分支名称"]', '雪景');
   await click('确定');
   await wait('document.querySelector(".versions .br-head")?.textContent.includes("雪景")');
-  await e(`document.querySelector('.ver.fork').click()`);
+  const mainVersionId = (await invoke('version.list', { tabId })).versions.find(
+    (v) => v.parentId === second.id && v.branchNumber === 0,
+  ).id;
+  await e(`document.querySelector('[data-key="ver-${mainVersionId}"]').click()`);
   await check(
-    '切回原分支后分叉行保留改名',
-    'document.querySelector(".versions .br-head")?.textContent.includes("主线")&&document.querySelector(".ver.fork")?.textContent.includes("雪景")',
+    '切回主线后目录顺序不变且分支保留改名',
+    `(()=>{
+      const dirs=[...document.querySelectorAll('.versions [data-branch-folder]')];
+      return document.querySelector('.versions .br-head')?.textContent.includes('主线') &&
+        dirs.length>=2 &&
+        dirs[0].textContent.includes('主线') &&
+        dirs[1].textContent.includes('雪景');
+    })()`,
   );
+  await e(`document.querySelectorAll('.versions [data-branch-folder]')[1].click()`);
+  await check(
+    '分支目录支持点击折叠并在折叠态保留缩略图预览',
+    `(()=>{
+      const dir=document.querySelectorAll('.versions [data-branch-folder]')[1];
+      return dir?.getAttribute('aria-expanded')==='false' && !!dir.querySelector('.ver-dir-ths img');
+    })()`,
+  );
+  await e(`document.querySelectorAll('.versions [data-branch-folder]')[1].click()`);
   await e(
     `document.querySelector('.versions .ths > span:has(img)').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:200}))`,
   );

@@ -1,10 +1,11 @@
 import { Fragment, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { Icon, Kbd, isMod, modKey } from '../kit/controls';
+import { Icon, Kbd, Seg, isMod, modKey } from '../kit/controls';
 import { Pop, useLeave } from '../kit/layer';
 import { ContextMenu } from '../kit/menu';
 import { FlipScope, SnapshotSwap, useExitList } from '../kit/motion';
 import { invokeUI } from '../lib/commands';
 import { versionDiff } from '../lib/versionDiff';
+import { allCollapsibleFolderIds, buildVersionDirectory } from '../lib/versionTree';
 import type { CommandTab } from '../shared/commands';
 import type { ImageOperation, WorkVersion } from '../shared/generation';
 import { originGone } from './original';
@@ -99,6 +100,11 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
     folded,
     toggleFold,
     saveFolded,
+    collapsedFolders,
+    toggleFolder,
+    saveCollapsedFolders,
+    filterMode,
+    setFilterMode,
     tree,
     name,
     delta,
@@ -106,9 +112,6 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
     draft,
     versions,
     pending,
-    subtree,
-    lastInSubtree,
-    left,
     col,
     rz,
     scroll,
@@ -157,12 +160,6 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
       tip: (img?.variant && VARIANT[img.variant]) || randomSummary(img?.random) || undefined,
     };
   };
-  /** 从 f 起沿第一个孩子一路往下：这条分支自己的那条线 */
-  const lineFrom = (f: WorkVersion) => {
-    const out = [f];
-    for (let x = kids(f.id)[0]; x; x = kids(x.id)[0]) out.push(x);
-    return out;
-  };
   /** 一版拿哪张出来代表：第一张没进回收站的；原图那一版是原图 */
   const firstImage = (x: WorkVersion) =>
     x.images.find((i) => !i.deleted)?.projectId ||
@@ -175,7 +172,13 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
     } else setPick(pick?.imageId === imageId ? null : { versionId: v.id, imageId });
     return true;
   };
-  const thumbs = (v: WorkVersion, on: boolean) => {
+  const indentPx = (depth: number, inFolder = false) => {
+    const clamped = Math.min(depth, 4);
+    if (clamped === 0) return 0;
+    return clamped * 12 + (inFolder ? 8 : 0);
+  };
+  const thumbs = (v: WorkVersion, on: boolean, depth = 0, inFolder = false) => {
+    const availW = Math.max(96, rowW - indentPx(depth, inFolder));
     const w = Math.round(TH_H * ratio(v));
     type Cell = { key: string; pin: boolean; node: React.ReactNode };
     const cells: Cell[] = [];
@@ -278,7 +281,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
     const over =
       rowsOf(
         cells.map(() => w),
-        rowW,
+        availW,
       ) > 2;
     const unfolded = open.includes(v.id);
     if (!over) return cells.map((c) => c.node);
@@ -297,7 +300,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
     // 先留下要钉住的（当前这张、正在生成的），再按顺序补，直到连同"+N"那格排不下两行
     const keep = new Set(cells.filter((c) => c.pin).map((c) => c.key));
     const fits = (k: Set<string>) =>
-      rowsOf([...cells.filter((c) => k.has(c.key)).map(() => w), TH_MORE], rowW) <= 2;
+      rowsOf([...cells.filter((c) => k.has(c.key)).map(() => w), TH_MORE], availW) <= 2;
     for (const c of cells) {
       if (keep.has(c.key)) continue;
       keep.add(c.key);
@@ -327,36 +330,210 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
       </span>,
     ];
   };
-  // 一行一行排出来（每行带 key，换一条线时留下的行移到新位置，离开的先浮起来再淡出）
+  const collapsibleFolders = allCollapsibleFolderIds(versions, tree);
+  const hasBranches = collapsibleFolders.length > 0;
+  const allFoldersCollapsed =
+    hasBranches && collapsibleFolders.every((id) => collapsedFolders.has(id));
+  const activeNewJobs = active.filter(
+    ({ job, appending }) => !job.versionId && !appending && job.state !== 'failed',
+  );
+  const placedNewJobs = new Set<string>();
+  const pushActiveJobRow = (
+    item: (typeof activeNewJobs)[number],
+    k: number,
+    depth: number,
+    inFolder: boolean,
+  ) => {
+    const { job } = item;
+    placedNewJobs.add(job.id);
+    const run = job.state === 'generating';
+    const n = run || job.continuous ? 1 : Math.min(job.count, 8);
+    rows.push({
+      key: `new-${job.id}`,
+      render: (gone) => (
+        <div
+          key={`new-${job.id}`}
+          data-key={`new-${job.id}`}
+          data-depth={Math.min(depth, 4)}
+          data-flip=""
+          data-exit="lift"
+          data-enter="fade"
+          className={`ver ${inFolder ? 'in-dir' : depth === 0 ? 'in-trunk' : ''} ${run ? '' : 'queued'} ${job.deferred ? 'deferred' : ''} ${gone ? 'leaving' : ''}`}
+        >
+          <span className="vh">
+            <span className="vn">第 {versions.length + 1 + k} 版</span>
+            {job.source === 'agent' && <span className="src">Agent</span>}
+            {job.operation && <span className="src">{OP_NAME[job.operation]}</span>}
+            {!run && <span className="src">{job.deferred ? '已暂缓' : '排队中'}</span>}
+          </span>
+          {job.summary && <span className="what">{job.summary}</span>}
+          <div className="ths">
+            {Array.from({ length: n }, (_, i) => (
+              <span
+                key={i}
+                className={`slot ${run ? 'run' : ''}`}
+                data-enter="fade"
+                style={
+                  {
+                    '--w': `${Math.round(TH_H * ratio(current!))}px`,
+                    '--p': `${Math.round((job.progress ?? 0.5) * 100)}%`,
+                  } as React.CSSProperties
+                }
+                data-tip={run ? '生成中' : job.deferred ? '已暂缓' : '排队中'}
+              />
+            ))}
+            {!run && job.count > n && <span className="more mono">+{job.count - n}</span>}
+          </div>
+        </div>
+      ),
+    });
+  };
+  // 方案 A：固定顺序父子目录树（底图置顶，主线优先，分支按编号原地展开，切换版本绝不跳底）
   const rows: Row[] = [];
   if (current) {
-    let end = current;
-    while (kids(end.id).length) end = kids(end.id)[0];
-    const line: WorkVersion[] = [];
-    for (let v: WorkVersion | undefined = end; v; v = byId(v.parentId)) line.unshift(v);
-    const mixed = line.some((x) => x.parentId && x.branchId === x.id);
-    for (const v of line) {
-      const on = v.id === current.id;
-      if ((v.parentId && v.branchId === v.id) || (!v.parentId && mixed))
+    const directory = buildVersionDirectory(versions, tree, {
+      currentId: current.id,
+      collapsedFolders,
+      filterMode,
+    });
+    for (const entry of directory) {
+      if (entry.kind === 'trunk-header') {
+        const v = entry.version;
+        const customMain = v.branchName && v.branchName !== '主线';
         rows.push({
-          key: `brm-${v.id}`,
+          key: entry.key,
           render: (gone) => (
             <div
-              key={`brm-${v.id}`}
-              data-key={`brm-${v.id}`}
+              key={entry.key}
+              data-key={entry.key}
+              data-branch-id={v.branchId}
               data-flip=""
               data-exit="lift"
               data-enter="fade"
-              className={`ver br-mark ${gone ? 'leaving' : ''}`}
-              onContextMenu={ctx(() => renameMenu(v, `[data-key="brm-${v.id}"]`))}
+              className={`ver ver-trunk ${entry.onActivePath ? 'is-path' : ''} ${gone ? 'leaving' : ''}`}
+              onContextMenu={ctx(() => renameMenu(v, `[data-key="${entry.key}"]`))}
             >
-              <Icon name="git-branch-line" />
-              <span className="t">{v.branchName}</span>
+              <span className="ver-role is-main">主线</span>
+              {customMain && <span className="t">{v.branchName}</span>}
+              <span className="ver-count mono">
+                {entry.versionCount} 版 · {entry.imageCount} 张
+              </span>
             </div>
           ),
         });
+        continue;
+      }
+      if (entry.kind === 'folder') {
+        const v = entry.version;
+        const defaultBranchName = v.branchNumber ? `分支 ${v.branchNumber}` : '主线';
+        const hasCustomName = !!v.branchName && v.branchName !== defaultBranchName;
+        const folderTitle = entry.isMain
+          ? hasCustomName
+            ? entry.isContinuation
+              ? `${v.branchName} · 延续`
+              : v.branchName
+            : entry.isContinuation
+              ? '主线延续'
+              : ''
+          : entry.isContinuation
+            ? `${v.branchName}（延续）`
+            : hasCustomName
+              ? v.branchName
+              : '';
+        const strip = entry.previewVersions.filter((x) => firstImage(x)).slice(-4);
+        const peekTitle = `${v.branchName} · ${entry.versionCount} 版 · ${entry.imageCount} 张`;
+        rows.push({
+          key: entry.key,
+          render: (gone) => (
+            <div
+              key={entry.key}
+              data-key={entry.key}
+              data-branch-folder={entry.folderId}
+              data-branch-id={v.branchId}
+              data-depth={Math.min(entry.depth, 4)}
+              data-flip=""
+              data-exit="lift"
+              data-enter="fade"
+              className={`ver ver-dir ${entry.isMain ? 'is-main' : 'is-branch'} ${entry.onActivePath ? 'is-path' : ''} ${entry.collapsed ? 'is-collapsed' : ''} ${gone ? 'leaving' : ''}`}
+              tabIndex={0}
+              role="button"
+              aria-expanded={!entry.collapsed}
+              onClick={() => toggleFolder(entry.folderId)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  toggleFolder(entry.folderId);
+                }
+              }}
+              onContextMenu={ctx(() =>
+                renameMenu(v, `[data-key="${entry.key}"]`, v.branchId !== current.branchId, false),
+              )}
+              {...peekProps(entry.key, v, peekTitle)}
+            >
+              <span className="ver-dir-h">
+                <Icon
+                  name={entry.collapsed ? 'arrow-right-s-line' : 'arrow-down-s-line'}
+                  className="ver-chev"
+                />
+                {entry.isMain ? (
+                  <span className="ver-role is-main">主线</span>
+                ) : entry.isContinuation ? (
+                  <span className="ver-role is-cont">延续</span>
+                ) : (
+                  <span className="ver-role is-branch">分支 {v.branchNumber}</span>
+                )}
+                {folderTitle && <span className="t">{folderTitle}</span>}
+                {entry.onActivePath && <span className="ver-dot" data-tip="当前选中位于此分支内" />}
+                <span className="ver-count mono">{entry.versionCount} 版</span>
+              </span>
+              {entry.collapsed && strip.length > 0 && (
+                <div
+                  className="ths ver-dir-ths"
+                  onPointerLeave={backToRow(entry.key, v, peekTitle)}
+                >
+                  {strip.map((x) => {
+                    const id = firstImage(x);
+                    return (
+                      <span
+                        key={x.id}
+                        style={{ '--w': `${Math.round(TH_H * ratio(x))}px` } as React.CSSProperties}
+                        onPointerEnter={(e) =>
+                          imgPeek(e, x, {
+                            id,
+                            ...(id === x.project.id
+                              ? { path: x.project.image_path, image: x.project, label: '原图' }
+                              : imgLabel(x, id, `${v.branchName} · `)),
+                          })
+                        }
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void go(x, id);
+                        }}
+                      >
+                        {id === x.project.id ? (
+                          <Thumb
+                            id={id}
+                            path={x.project.thumbnail_path || x.project.image_path}
+                            image={x.project}
+                            tab={tab.id}
+                          />
+                        ) : (
+                          <Thumb id={id} tab={tab.id} />
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ),
+        });
+        continue;
+      }
+
+      const v = entry.version;
+      const on = v.id === current.id;
       const spawned = derived.filter((d) => d.source.versionId === v.id);
-      // 缩略图收起来了（正在往这一版里生成时照样显示，看得到进度）
       const count =
         v.images.filter((i) => !i.deleted).length + (firstImage(v) === v.project.id ? 1 : 0);
       const busy = active.some(
@@ -364,25 +541,35 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
           job.versionId === v.id || (!job.versionId && appending && job.parentId === v.id),
       );
       const fold = folded.has(v.id) && !busy && count > 0;
+      const clampedDepth = Math.min(entry.depth, 4);
+      const rootRole = entry.isRoot ? (v.isStart || originGone(v) ? '起点' : '底图') : '';
       rows.push({
-        key: `ver-${v.id}`,
+        key: entry.key,
         render: (gone) => (
           <div
-            key={`ver-${v.id}`}
-            data-key={`ver-${v.id}`}
+            key={entry.key}
+            data-key={entry.key}
+            data-depth={clampedDepth}
             data-flip=""
             data-exit="lift"
             data-enter="fade"
-            className={`ver ${on ? 'on' : ''} ${gone ? 'leaving' : ''}`}
+            className={`ver ${entry.isRoot ? 'ver-root' : entry.inFolder ? 'in-dir' : 'in-trunk'} ${entry.isMain ? 'is-main' : 'is-branch'} ${entry.onActivePath ? 'is-path' : ''} ${on ? 'on' : ''} ${gone ? 'leaving' : ''}`}
             tabIndex={0}
             role="button"
             aria-current={on || undefined}
             onClick={() => void go(v)}
             onKeyDown={(e) => e.key === 'Enter' && void go(v)}
-            onContextMenu={ctx(() => renameMenu(v, `[data-key="ver-${v.id}"]`, false, true))}
-            {...peekProps(`ver-${v.id}`, v, name(v))}
+            onContextMenu={ctx(() => renameMenu(v, `[data-key="${entry.key}"]`, false, true))}
+            {...peekProps(entry.key, v, name(v))}
           >
             <span className="vh">
+              {entry.isRoot ? (
+                <span className={`ver-role ${rootRole === '底图' ? 'is-root' : 'is-start'}`}>
+                  {rootRole}
+                </span>
+              ) : (
+                <span className={`ver-node-dot ${on ? 'on' : ''}`} aria-hidden="true" />
+              )}
               <span className="vn">{name(v)}</span>
               {v.source === 'agent' && <span className="src">Agent</span>}
               {v.operation && (
@@ -402,6 +589,11 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
                   }}
                 >
                   新作品
+                </span>
+              )}
+              {entry.isForkPoint && (
+                <span className="ver-fork-tag" data-tip="此版本下方分出多条路径">
+                  {entry.forkCount} 路
                 </span>
               )}
               {fold && <span className="ver-n">{count} 张</span>}
@@ -470,14 +662,15 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
                 className="ths"
                 data-key={`ths-${v.id}`}
                 data-grow=""
-                onPointerLeave={backToRow(`ver-${v.id}`, v, name(v))}
+                onPointerLeave={backToRow(entry.key, v, name(v))}
               >
-                {thumbs(v, on)}
+                {thumbs(v, on, entry.depth, entry.inFolder)}
               </div>
             )}
           </div>
         ),
       });
+
       if (on && draft && !draft.empty && !draftQueued) {
         const fail = job?.state === 'failed' && !job.versionId;
         const fake = {
@@ -487,26 +680,32 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
           project: tab.project!,
           number: versions.length + 1,
         } as WorkVersion;
+        const willBranch = kids(v.id).length > 0;
+        const nextBranchNum = Math.max(0, ...versions.map((x) => x.branchNumber)) + 1;
         rows.push({
           key: 'draft',
           render: (gone) => (
             <div
               key="draft"
               data-key="draft"
+              data-depth={clampedDepth}
               data-flip=""
               data-exit="lift"
               data-enter="fade"
-              className={`ver draft ${gone ? 'leaving' : ''}`}
+              className={`ver draft ${entry.inFolder ? 'in-dir' : entry.isRoot ? '' : 'in-trunk'} ${gone ? 'leaving' : ''}`}
               tabIndex={0}
               {...peekProps('draft', fake, '未生成')}
             >
               <span className="vh">
                 <span className="vn">
                   未生成
-                  {kids(v.id).length
-                    ? ` · 分支 ${Math.max(0, ...versions.map((x) => x.branchNumber)) + 1}`
-                    : ''}
+                  {willBranch ? ` · 分支 ${nextBranchNum}` : ''}
                 </span>
+                {willBranch ? (
+                  <span className="ver-role is-new-branch">新建分支</span>
+                ) : (
+                  <span className="ver-role is-cont">延续 {v.branchName}</span>
+                )}
               </span>
               <VersionSummary diff={draft} />
               <div className="ths">
@@ -534,17 +733,17 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
             <div
               key={`q-${j.id}`}
               data-key={`q-${j.id}`}
+              data-depth={clampedDepth}
               data-flip=""
               data-exit="lift"
               data-enter="fade"
-              className={`ver draft ${gone ? 'leaving' : ''}`}
+              className={`ver draft ${entry.inFolder ? 'in-dir' : entry.isRoot ? '' : 'in-trunk'} ${gone ? 'leaving' : ''}`}
             >
               <span className="vh">
                 <span className="vn">待确认</span>
                 <span className="src">Agent</span>
                 {j.operation && <span className="src">{opPlan(j).name}</span>}
               </span>
-              {/* Agent 的图片操作（2.48）：写对哪张图做什么，缩略图位置放预览小图（遮罩和框、扩出来的区域） */}
               {j.operation ? (
                 <span className="what">{opPlan(j).text}</span>
               ) : (
@@ -576,222 +775,14 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
             </div>
           ),
         });
-      // 分叉：刚离开的那条线排在最前，其余按最新的在上面
-      const forks = kids(v.id)
-        .filter((k) => !line.includes(k))
-        .map((k) => ({ k, last: lastInSubtree(k) }))
-        .sort(
-          (a, b) =>
-            Number(b.k.branchId === left) - Number(a.k.branchId === left) || b.last - a.last,
-        )
-        .map((x) => x.k);
-      const fo = open.includes(`fork:${v.id}`);
-      const list = forks.length > 3 && !fo ? forks.slice(0, 2) : forks;
-      for (const f of list) {
-        const all = subtree(f);
-        const title = `${f.branchName} · ${all.length} 版 · ${all.reduce((n, x) => n + x.images.filter((i) => !i.deleted).length, 0)} 张`;
-        // 分叉行常态带一排小图：这条分支最近几版各一张，在主线上也看得到分支的图（11-01）
-        const fl = lineFrom(f);
-        const fx = open.includes(`forkx:${f.id}`);
-        const strip = fl.filter((x) => firstImage(x)).slice(-4);
-        rows.push({
-          key: `fork-${f.id}`,
-          render: (gone) => (
-            <div
-              key={`fork-${f.id}`}
-              data-key={`fork-${f.id}`}
-              data-flip=""
-              data-exit="lift"
-              data-enter="fade"
-              className={`ver fork ${gone ? 'leaving' : ''}`}
-              tabIndex={0}
-              role="button"
-              onClick={() => void go(f)}
-              onKeyDown={(e) => e.key === 'Enter' && void go(f)}
-              onContextMenu={ctx(() => renameMenu(f, `[data-key="fork-${f.id}"]`, true))}
-              {...peekProps(`fork-${f.id}`, f, title)}
-            >
-              <Icon name="git-branch-line" />
-              <span className="fk">
-                <span className="fk-name">
-                  <span className="t">{f.branchName}</span>
-                  {f.branchId === left && <span className="fk-left">上次所在</span>}
-                  {f.source === 'agent' && <span className="src">Agent</span>}
-                </span>
-                <VersionSummary compact diff={delta(f)} />
-                {!fx && strip.length > 0 && (
-                  <span className="ths fk-ths" onPointerLeave={backToRow(`fork-${f.id}`, f, title)}>
-                    {strip.map((x) => {
-                      const id = firstImage(x);
-                      return (
-                        <span
-                          key={x.id}
-                          style={
-                            { '--w': `${Math.round(TH_H * ratio(x))}px` } as React.CSSProperties
-                          }
-                          onPointerEnter={(e) =>
-                            imgPeek(e, x, {
-                              id,
-                              ...(id === x.project.id
-                                ? { path: x.project.image_path, image: x.project, label: '原图' }
-                                : imgLabel(x, id, `${f.branchName} · `)),
-                            })
-                          }
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void go(x, id);
-                          }}
-                        >
-                          {id === x.project.id ? (
-                            <Thumb
-                              id={id}
-                              path={x.project.thumbnail_path || x.project.image_path}
-                              image={x.project}
-                              tab={tab.id}
-                            />
-                          ) : (
-                            <Thumb id={id} tab={tab.id} />
-                          )}
-                        </span>
-                      );
-                    })}
-                  </span>
-                )}
-              </span>
-              <button
-                className={`btn quiet sm icon fk-open ${fx ? 'on' : ''}`}
-                aria-label={fx ? '收起此分支' : '展开此分支'}
-                data-tip={fx ? '收起' : `展开此分支的 ${fl.length} 版，无须切换`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setOpen(
-                    fx ? open.filter((x) => x !== `forkx:${f.id}`) : [...open, `forkx:${f.id}`],
-                  );
-                }}
-              >
-                <Icon name={fx ? 'arrow-up-s-line' : 'arrow-down-s-line'} />
-              </button>
-            </div>
-          ),
-        });
-        // 就地展开：这条分支的各版一行一个，左边一张小图；点了才切过去
-        if (fx)
-          for (const x of fl) {
-            const id = firstImage(x);
-            const t = `${f.branchName} · ${name(x)}`;
-            rows.push({
-              key: `fx-${x.id}`,
-              render: (gone) => (
-                <div
-                  key={`fx-${x.id}`}
-                  data-key={`fx-${x.id}`}
-                  data-flip=""
-                  data-exit="lift"
-                  data-enter="fade"
-                  className={`ver fork-ver ${gone ? 'leaving' : ''}`}
-                  tabIndex={0}
-                  role="button"
-                  onClick={() => void go(x)}
-                  onKeyDown={(e) => e.key === 'Enter' && void go(x)}
-                  {...peekProps(`fx-${x.id}`, x, t)}
-                >
-                  {id ? (
-                    <span className="ths fx-th" onPointerLeave={backToRow(`fx-${x.id}`, x, t)}>
-                      <span
-                        style={{ '--w': `${Math.round(TH_H * ratio(x))}px` } as React.CSSProperties}
-                        onPointerEnter={(e) =>
-                          imgPeek(e, x, { id, ...imgLabel(x, id, `${f.branchName} · `) })
-                        }
-                      >
-                        <Thumb id={id} tab={tab.id} />
-                      </span>
-                    </span>
-                  ) : (
-                    <span className="fx-th empty" />
-                  )}
-                  <span className="fk">
-                    <span className="fk-name">
-                      <span className="t">{name(x)}</span>
-                      <span className="ver-n">{x.images.filter((i) => !i.deleted).length} 张</span>
-                    </span>
-                    <VersionSummary compact diff={delta(x)} />
-                  </span>
-                </div>
-              ),
-            });
-          }
-      }
-      if (list.length < forks.length || (fo && forks.length > 3))
-        rows.push({
-          key: `forkmore-${v.id}`,
-          render: (gone) => (
-            <div
-              key={`forkmore-${v.id}`}
-              data-key={`forkmore-${v.id}`}
-              data-flip=""
-              data-exit="lift"
-              className={`ver fork more ${gone ? 'leaving' : ''}`}
-              tabIndex={0}
-              role="button"
-              onClick={() =>
-                setOpen(fo ? open.filter((x) => x !== `fork:${v.id}`) : [...open, `fork:${v.id}`])
-              }
-            >
-              <Icon name={fo ? 'arrow-up-s-line' : 'more-line'} />
-              <span className="fk">
-                <span className="what">
-                  {fo ? '收起' : `其余 ${forks.length - list.length} 个分支`}
-                </span>
-              </span>
-            </div>
-          ),
-        });
-    }
-    // 还没出图、要另起一版的每一份：正在生成的是实底加墨色细条，排队的是虚线格子
-    active
-      .filter(({ job, appending }) => !job.versionId && !appending && job.state !== 'failed')
-      .forEach(({ job }, k) => {
-        const run = job.state === 'generating';
-        const n = run || job.continuous ? 1 : Math.min(job.count, 8);
-        rows.push({
-          key: `new-${job.id}`,
-          render: (gone) => (
-            <div
-              key={`new-${job.id}`}
-              data-key={`new-${job.id}`}
-              data-flip=""
-              data-exit="lift"
-              data-enter="fade"
-              className={`ver ${run ? '' : 'queued'} ${job.deferred ? 'deferred' : ''} ${gone ? 'leaving' : ''}`}
-            >
-              <span className="vh">
-                <span className="vn">第 {versions.length + 1 + k} 版</span>
-                {job.source === 'agent' && <span className="src">Agent</span>}
-                {job.operation && <span className="src">{OP_NAME[job.operation]}</span>}
-                {!run && <span className="src">{job.deferred ? '已暂缓' : '排队中'}</span>}
-              </span>
-              {job.summary && <span className="what">{job.summary}</span>}
-              <div className="ths">
-                {Array.from({ length: n }, (_, i) => (
-                  <span
-                    key={i}
-                    className={`slot ${run ? 'run' : ''}`}
-                    data-enter="fade"
-                    style={
-                      {
-                        '--w': `${Math.round(TH_H * ratio(current))}px`,
-                        '--p': `${Math.round((job.progress ?? 0.5) * 100)}%`,
-                      } as React.CSSProperties
-                    }
-                    data-tip={run ? '生成中' : job.deferred ? '已暂缓' : '排队中'}
-                  />
-                ))}
-                {!run && job.count > n && <span className="more mono">+{job.count - n}</span>}
-              </div>
-            </div>
-          ),
-        });
+      activeNewJobs.forEach((item, k) => {
+        if (item.job.parentId === v.id) pushActiveJobRow(item, k, entry.depth, entry.inFolder);
       });
+    }
+    // 兜底：若某个排队/生成中的任务其父版本被折叠或筛选隐藏，仍显示在列表底部以免丢失可见性
+    activeNewJobs.forEach((item, k) => {
+      if (!placedNewJobs.has(item.job.id)) pushActiveJobRow(item, k, 0, false);
+    });
   }
   // 浮层的滚动条画在浮层外面（ScrollLayer）：指针移到它上面、拖动它都还算在浮层里，离开滚动条、松手时再看指针在哪
   const inPeek = (t: EventTarget | null) =>
@@ -856,6 +847,24 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
         </span>
         {versions.length > 1 && (
           <>
+            {hasBranches && (
+              <button
+                className="btn quiet sm icon"
+                aria-label={allFoldersCollapsed ? '展开全部分支目录' : '折叠全部分支目录'}
+                data-tip={allFoldersCollapsed ? '展开全部分支目录' : '折叠全部分支目录'}
+                onClick={() =>
+                  saveCollapsedFolders(
+                    allFoldersCollapsed
+                      ? new Set(
+                          [...collapsedFolders].filter((id) => !collapsibleFolders.includes(id)),
+                        )
+                      : new Set([...collapsedFolders, ...collapsibleFolders]),
+                  )
+                }
+              >
+                <Icon name={allFoldersCollapsed ? 'folder-open-line' : 'folder-line'} />
+              </button>
+            )}
             <button
               className="btn quiet sm icon"
               aria-label={allFolded ? '展开全部缩略图' : '收起全部缩略图'}
@@ -882,6 +891,35 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
           </>
         )}
       </div>
+      {hasBranches && (
+        <div className="ver-bar">
+          <Seg
+            className="ver-filter"
+            label="目录筛选"
+            value={filterMode}
+            onChange={setFilterMode}
+            items={
+              [
+                ['all', '全部目录'],
+                ['active-path', '仅当前路径'],
+              ] as const
+            }
+          />
+          {current && (
+            <span
+              className={`ver-role ${!current.parentId ? (current.isStart || originGone(current) ? 'is-start' : 'is-root') : current.branchNumber === 0 ? 'is-main' : 'is-branch'}`}
+            >
+              {!current.parentId
+                ? current.isStart || originGone(current)
+                  ? '起点'
+                  : '底图'
+                : current.branchNumber === 0
+                  ? '主线'
+                  : `分支 ${current.branchNumber}`}
+            </span>
+          )}
+        </div>
+      )}
       <SnapshotSwap swapKey={shownTab} root={scroll} />
       <FlipScope root={scroll}>
         <div

@@ -106,15 +106,60 @@
 /* ---------- 版本栏 ---------- */
 .ver .ths span { transition: opacity var(--dur-2) var(--ease-out); }
 .ver .ths .slot.run::after { width: var(--p, 0%); transition: width 400ms linear; }
-/* 2.23 重新设计：不缩进，只有当前这条线；离开的行浮起来淡出，所以滚动区要能定位 */
+/* 方案 A：固定顺序父子目录树（底图置顶、主线明确、分支原地折叠展开、点击不跳动） */
 .versions .scroll { position: relative; }
 .ver[data-d] { margin-left: 0; }
 .ver[data-d]::before { display: none; }
 .ver:focus-visible { outline: 2px solid var(--text-2); outline-offset: -2px; }
-.ver .vh { display: flex; align-items: center; gap: 0; min-height: 16px; }
-.ver .vn { font: var(--fs-caption)/var(--lh-caption) var(--font-mono); color: var(--text-3); }
-.ver.on .vn { color: var(--text-2); }
+.ver .vh { display: flex; align-items: center; gap: var(--sp-1); min-height: 16px; min-width: 0; }
+.ver .vn { font: var(--fs-caption)/var(--lh-caption) var(--font-mono); color: var(--text-3); flex: 0 0 auto; }
+.ver.on .vn { color: var(--text); font-weight: var(--fw-strong); }
+.ver.on { box-shadow: 0 0 0 var(--bw) var(--cinnabar-text); }
+.ver .src { margin-left: 0; }
 .ver .src.link:hover { color: var(--text); border-color: var(--text-3); }
+.ver-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-1); padding: var(--sp-1) var(--sp-2); border-bottom: var(--bw) solid var(--divider); background: var(--pane); }
+.ver-bar .ver-filter { height: auto; font-size: var(--fs-caption); }
+.ver-bar .ver-filter > span { padding: var(--sp-0) var(--sp-2); line-height: var(--lh-caption); }
+.ver-role { display: inline-flex; align-items: center; padding: 0 5px; border-radius: var(--r-tag); font-size: var(--fs-caption); line-height: var(--lh-caption); font-weight: var(--fw-strong); flex: 0 0 auto; white-space: nowrap; }
+.ver-role.is-root, .ver-role.is-main { background: var(--ink); color: var(--on-ink); }
+.ver-role.is-start { background: var(--selected); color: var(--text-2); border: var(--bw) solid var(--border); }
+.ver-role.is-branch { background: var(--hover); color: var(--text-2); border: var(--bw) solid var(--border); }
+.ver-role.is-cont { background: transparent; color: var(--text-3); border: var(--bw) solid var(--border); font-weight: var(--fw-regular); }
+.ver-role.is-new-branch { background: var(--warn-wash); color: var(--warn); }
+.ver-node-dot { width: 5px; height: 5px; border-radius: var(--r-pill); background: var(--border); flex: 0 0 auto; }
+.ver.is-main .ver-node-dot { background: var(--text-3); }
+.ver-node-dot.on { width: var(--mark); height: var(--mark); border-radius: 2px; background: var(--cinnabar); }
+.ver-fork-tag { padding: 0 var(--sp-1); border-radius: var(--r-tag); background: var(--hover); color: var(--text-3); font-size: var(--fs-caption); line-height: var(--lh-caption); flex: 0 0 auto; white-space: nowrap; }
+.ver.ver-root { margin-top: var(--sp-2); margin-bottom: var(--sp-1); background: var(--surface); border: var(--bw) solid var(--border); }
+.ver.ver-root:hover { background: var(--surface); border-color: var(--text-3); }
+.ver.ver-root.on { border-color: var(--cinnabar); box-shadow: 0 0 0 var(--bw) var(--cinnabar-wash); }
+.ver.ver-trunk { flex-direction: row; align-items: center; gap: var(--sp-1); margin-top: var(--sp-1); padding: var(--sp-1) var(--sp-2); font-size: var(--fs-caption); line-height: var(--lh-caption); color: var(--text-2); }
+.ver.ver-trunk:hover { background: var(--hover); }
+.ver.ver-trunk .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--fw-strong); color: var(--text); }
+.ver.ver-trunk .ver-count, .ver.ver-dir .ver-count { margin-left: auto; font-size: var(--fs-caption); line-height: var(--lh-caption); color: var(--text-3); flex: 0 0 auto; white-space: nowrap; }
+.ver.in-trunk { margin-left: 10px; }
+.ver.in-trunk::before { content: ""; position: absolute; left: -6px; top: -2px; bottom: -2px; width: var(--rule-w); border-radius: var(--r-pill); background: var(--border); }
+.ver.in-trunk.is-path::before { background: var(--cinnabar-text); }
+.ver.ver-dir { margin-top: var(--sp-2); padding: 5px 7px; gap: var(--sp-1); border: var(--bw) solid var(--border); background: var(--bg); cursor: pointer; }
+.ver.ver-dir:hover { background: var(--surface); border-color: var(--text-3); }
+.ver.ver-dir.is-path { background: var(--surface); border-color: var(--cinnabar-text); }
+.ver.ver-dir .ver-dir-h { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; }
+.ver.ver-dir .ver-chev { font-size: var(--icon-sm); color: var(--text-3); flex: 0 0 auto; }
+.ver.ver-dir .t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-small); line-height: var(--lh-small); font-weight: var(--fw-strong); color: var(--text); }
+.ver.ver-dir .ver-dot { width: var(--mark); height: var(--mark); border-radius: var(--r-pill); background: var(--cinnabar); flex: 0 0 auto; }
+.ver.ver-dir .ver-dir-ths { margin-top: var(--sp-0); padding-left: var(--sp-4); }
+.ver.ver-dir .ver-dir-ths img { height: 28px; width: auto; max-width: 48px; }
+.ver.ver-dir[data-depth="1"] { margin-left: 12px; }
+.ver.ver-dir[data-depth="2"] { margin-left: 24px; }
+.ver.ver-dir[data-depth="3"] { margin-left: 34px; }
+.ver.ver-dir[data-depth="4"] { margin-left: 42px; }
+.ver.in-dir[data-depth="1"] { margin-left: 20px; }
+.ver.in-dir[data-depth="2"] { margin-left: 32px; }
+.ver.in-dir[data-depth="3"] { margin-left: 40px; }
+.ver.in-dir[data-depth="4"] { margin-left: 46px; }
+.ver.ver-dir::before, .ver.in-dir::before { content: ""; position: absolute; left: -8px; top: -4px; bottom: -4px; width: var(--bw); background: var(--border); pointer-events: none; }
+.ver.ver-dir::after { content: ""; position: absolute; left: -8px; top: 14px; width: 7px; height: var(--bw); background: var(--border); pointer-events: none; }
+.ver.ver-dir.is-path::before, .ver.ver-dir.is-path::after, .ver.in-dir.is-path::before { background: var(--cinnabar-text); }
 .ver .what { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
 .ver .what .mono > span + span { margin-left: 2px; }
 /* 完整对比：一处改动整个换行；单独一处比一行还宽时才在里面折行，不横着滚 */
