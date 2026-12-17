@@ -530,12 +530,21 @@ export async function settingsChecks(context, restart) {
     undefined,
     'once',
   );
+  const updateDialog = 'document.querySelector("[role=dialog]:not(.leaving *)")';
+  const confirmUpdateCheck = async () => {
+    await click('检查更新');
+    await wait(`${updateDialog}?.querySelector('h3')?.textContent?.includes('第 1/2 步')`);
+    await click('继续', updateDialog);
+    await wait(`${updateDialog}?.querySelector('h3')?.textContent?.includes('第 2/2 步')`);
+    await click('确定检查', updateDialog);
+    await wait(`!${updateDialog}`);
+  };
   if (
     await e(
       "[...document.querySelectorAll('button')].some(b=>b.textContent.trim()==='检查更新'&&!b.disabled&&b.getAttribute('aria-disabled')!=='true')",
     )
   )
-    await click('检查更新');
+    await confirmUpdateCheck();
   await wait('document.body.innerText.includes("发现新版本 99.0.0")');
   await check(
     '更新结果来自验收替身',
@@ -549,11 +558,33 @@ export async function settingsChecks(context, restart) {
   );
   doubles.updateVersion = '99.0.1';
   await click('检查更新');
+  await wait(`${updateDialog}?.querySelector('h3')?.textContent?.includes('第 1/2 步')`);
+  await click('取消', updateDialog);
+  await wait(`!${updateDialog}`);
+  await check(
+    '检查更新第 1 步取消不触发检查',
+    'document.body.innerText.includes("发现新版本 99.0.0")&&!document.body.innerText.includes("发现新版本 99.0.1")',
+    undefined,
+    'once',
+  );
+  await click('检查更新');
+  await wait(`${updateDialog}?.querySelector('h3')?.textContent?.includes('第 1/2 步')`);
+  await click('继续', updateDialog);
+  await wait(`${updateDialog}?.querySelector('h3')?.textContent?.includes('第 2/2 步')`);
+  await click('取消', updateDialog);
+  await wait(`!${updateDialog}`);
+  await check(
+    '检查更新第 2 步取消不触发检查',
+    'document.body.innerText.includes("发现新版本 99.0.0")&&!document.body.innerText.includes("发现新版本 99.0.1")',
+    undefined,
+    'once',
+  );
+  await confirmUpdateCheck();
   await wait('document.body.innerText.includes("发现新版本 99.0.1")');
   await check('再次检查显示更新的版本', 'document.body.innerText.includes("发现新版本 99.0.1")');
   doubles.updateError = '验收模拟网络失败';
   try {
-    await click('检查更新');
+    await confirmUpdateCheck();
     await wait(
       `(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='检查更新');return !!b&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'})()`,
     );

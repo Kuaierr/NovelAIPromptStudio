@@ -80,6 +80,12 @@ export async function settingsExceptionChecks({ h, commandHandlers, preferences,
     await h.reload();
     await h.section('关于与更新');
     await h.click('检查更新');
+    const updateDialog = 'document.querySelector("[role=dialog]:not(.leaving *)")';
+    await h.wait(`${updateDialog}?.querySelector('h3')?.textContent?.includes('第 1/2 步')`);
+    await h.click('继续', updateDialog);
+    await h.wait(`${updateDialog}?.querySelector('h3')?.textContent?.includes('第 2/2 步')`);
+    await h.click('确定检查', updateDialog);
+    await h.wait(`!${updateDialog}`);
     await h.wait('document.body.innerText.includes("检查更新失败")');
     await h.check(
       '检查失败提供重试入口',

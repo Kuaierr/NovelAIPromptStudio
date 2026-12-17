@@ -9,7 +9,7 @@ import {
   type ReleaseNotes as Notes,
 } from '../lib/releaseNotes.js';
 import { Icon, Logo, Seg, Switch } from '../kit/controls';
-import { Dialog } from '../kit/dialog';
+import { Dialog, useAsk } from '../kit/dialog';
 import { useNotifications } from '../kit/toast';
 import { CDK_PROBLEMS, useUpdates } from '../state/updates';
 import { StructuredReleaseNotes } from './StructuredReleaseNotes';
@@ -204,6 +204,9 @@ function UpdateSourceRows({ u }: { u: ReturnType<typeof useUpdates> }) {
 export function About({ onInstallUpdate }: { onInstallUpdate: () => Promise<unknown> }) {
   const notify = useNotifications();
   const u = useUpdates();
+  const [askDialog, ask] = useAsk();
+  const [checkOpen, setCheckOpen] = useState(false);
+  const [checkStep, setCheckStep] = useState<1 | 2>(1);
   const [notesOpen, setNotesOpen] = useState(true);
   const [licenses, setLicenses] = useState(false);
   const [log, setLog] = useState<string | null>(null);
@@ -256,6 +259,24 @@ export function About({ onInstallUpdate }: { onInstallUpdate: () => Promise<unkn
     return () => clearTimeout(t);
   }, [found, !!fresh, st?.latestVersion]);
   const notesView = fresh ? 'fresh' : waited ? 'markdown' : 'loading';
+  const confirmDownload = async () => {
+    const ok = await ask({
+      title: '确认下载官方更新？',
+      body: '当前版本包含自定义改动（Antigravity MCP/Skill 与目录树版本栏）。下载并安装上游官方更新将会覆盖这些自定义功能。',
+      ok: '仍然下载',
+      danger: true,
+    });
+    if (ok) void u.download();
+  };
+  const confirmInstall = async () => {
+    const ok = await ask({
+      title: '确认重启并覆盖安装？',
+      body: '即将安装上游官方更新包并重启软件，当前自定义改动（Antigravity MCP/Skill 与目录树版本栏）将被覆盖。确定继续？',
+      ok: '确定重启安装',
+      danger: true,
+    });
+    if (ok) void onInstallUpdate();
+  };
   const banner = found && st && (
     <>
       <div className={`banner info upd ${st.phase === 'downloading' ? 'down' : ''}`}>
@@ -300,7 +321,7 @@ export function About({ onInstallUpdate }: { onInstallUpdate: () => Promise<unkn
             <button
               className="btn ink sm"
               disabled={!st.canInstallUpdate}
-              onClick={() => void onInstallUpdate()}
+              onClick={() => void confirmInstall()}
             >
               重启并安装
             </button>
@@ -318,7 +339,7 @@ export function About({ onInstallUpdate }: { onInstallUpdate: () => Promise<unkn
               className="btn ink sm"
               disabled={!st.canDownloadUpdate}
               data-tip={!st.canDownloadUpdate ? '开发模式不下载更新' : undefined}
-              onClick={() => void u.download()}
+              onClick={() => void confirmDownload()}
             >
               下载
             </button>
@@ -395,7 +416,10 @@ export function About({ onInstallUpdate }: { onInstallUpdate: () => Promise<unkn
           className={`btn sm ${checking ? 'loading' : ''}`}
           disabled={checking || downloading || !st}
           data-tip={downloading ? '请等待下载完成后再检查' : undefined}
-          onClick={() => void u.check()}
+          onClick={() => {
+            setCheckStep(1);
+            setCheckOpen(true);
+          }}
         >
           {checking && <Icon name="loader-4-line" />}
           {checking ? '检查中' : failed ? '重试' : '检查更新'}
@@ -494,6 +518,52 @@ export function About({ onInstallUpdate }: { onInstallUpdate: () => Promise<unkn
           </button>
         </div>
       </Dialog>
+      <Dialog
+        open={checkOpen}
+        onClose={() => setCheckOpen(false)}
+        label={checkStep === 2 ? '再次确认检查更新' : '确认检查更新'}
+      >
+        {checkStep === 1 ? (
+          <>
+            <h3>确认检查更新？（第 1/2 步）</h3>
+            <p>
+              当前版本为自定义构建版（含 Antigravity MCP/Skill 支持与目录树版本栏）。将连接
+              {mirror ? ' Mirror酱 ' : ' GitHub '}
+              上游更新源查询新版本；后续如安装官方更新将会覆盖当前自定义功能。
+            </p>
+            <div className="acts">
+              <button className="btn quiet" onClick={() => setCheckOpen(false)}>
+                取消
+              </button>
+              <button className="btn ink" onClick={() => setCheckStep(2)}>
+                继续
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            <h3>再次确认：立即检查更新？（第 2/2 步）</h3>
+            <p>
+              此操作仅联网查询上游版本信息，不会自动安装。请确认你仍要执行检查更新，且后续勿误点覆盖安装。
+            </p>
+            <div className="acts">
+              <button className="btn quiet" onClick={() => setCheckOpen(false)}>
+                取消
+              </button>
+              <button
+                className="btn line-danger"
+                onClick={() => {
+                  setCheckOpen(false);
+                  void u.check();
+                }}
+              >
+                确定检查
+              </button>
+            </div>
+          </>
+        )}
+      </Dialog>
+      {askDialog}
     </SetPage>
   );
 }
