@@ -107,7 +107,8 @@ describe('version persistence', () => {
       });
       expect(next.number).toBe(2);
       expect(next.branchName).toBe('主线');
-      const branch = store.append({
+      // Re-generating from root without creating a branch stays on 主线 (no auto-fork).
+      const stillMain = store.append({
         workId: 'work',
         parentId: root.id,
         project: changed,
@@ -115,52 +116,163 @@ describe('version persistence', () => {
         image: { id: 'image' },
         seed: 4,
       });
-      expect(branch.number).toBe(3);
+      expect(stillMain.number).toBe(3);
+      expect(stillMain.branchName).toBe('主线');
+      expect(stillMain.branchId).toBe(root.branchId);
+      // Manual branch creation pins a base image as the branch's first version.
+      const branch = store.createBranch({
+        workId: 'work',
+        parentId: root.id,
+        imageId: 'image',
+        project: changed,
+        name: '',
+      });
+      expect(branch.number).toBe(4);
+      expect(branch.isBranchBase).toBe(true);
+      expect(branch.branchBase).toEqual({ sourceVersionId: root.id, sourceImageId: 'image' });
       expect(branch.branchName).toBe('分支 1');
       store.rename(branch.branchId, 'Another');
       expect(store.get(branch.id).branchName).toBe('Another');
       store.rename(branch.branchId, '');
       expect(store.get(branch.id).branchName).toBe('分支 1');
+      // Same-source + same-operation merges into one version inside the target branch with per-image op metadata.
+      const emo1 = store.append({
+        workId: 'work',
+        parentId: branch.id,
+        branchId: branch.branchId,
+        project: changed,
+        source: 'user',
+        image: { id: 'image' },
+        seed: 10,
+        operation: {
+          kind: 'director',
+          tool: 'emotion',
+          sourceProjectId: 'image',
+          emotion: 'happy',
+          defry: 0,
+        },
+      });
+      const emo2 = store.append({
+        workId: 'work',
+        parentId: branch.id,
+        branchId: branch.branchId,
+        project: changed,
+        source: 'user',
+        image: { id: 'image' },
+        seed: 10,
+        operation: {
+          kind: 'director',
+          tool: 'emotion',
+          sourceProjectId: 'image',
+          emotion: 'angry',
+          defry: 2,
+        },
+      });
+      expect(emo2.id).toBe(emo1.id);
+      expect(emo2.branchId).toBe(branch.branchId);
+      expect(emo2.images.map((i) => i.operation?.emotion)).toEqual(['happy', 'angry']);
+      expect(emo2.images.map((i) => i.operation?.defry)).toEqual([0, 2]);
+      // Different director tool creates a separate version in the same branch (no auto-fork).
+      const lineart = store.append({
+        workId: 'work',
+        parentId: branch.id,
+        branchId: branch.branchId,
+        project: changed,
+        source: 'user',
+        image: { id: 'image' },
+        seed: 10,
+        operation: { kind: 'director', tool: 'lineart', sourceProjectId: 'image' },
+      });
+      expect(lineart.id).not.toBe(emo1.id);
+      expect(lineart.branchId).toBe(branch.branchId);
+      // Inpaint stays an independent version inside the same branch.
+      const paint1 = store.append({
+        workId: 'work',
+        parentId: branch.id,
+        branchId: branch.branchId,
+        project: changed,
+        source: 'user',
+        image: { id: 'image' },
+        seed: 11,
+        operation: { kind: 'inpaint', sourceProjectId: 'image' },
+      });
+      const paint2 = store.append({
+        workId: 'work',
+        parentId: branch.id,
+        branchId: branch.branchId,
+        project: changed,
+        source: 'user',
+        image: { id: 'image' },
+        seed: 12,
+        operation: { kind: 'inpaint', sourceProjectId: 'image' },
+      });
+      expect(paint2.id).not.toBe(paint1.id);
+      expect(paint2.branchId).toBe(branch.branchId);
       db.exec("UPDATE projects SET deleted_at='now'");
       expect(store.get(next.id).images[0].deleted).toBe(true);
-      expect(store.list('work')).toHaveLength(3);
+      expect(store.list('work')).toHaveLength(8);
       store.ensure('new-work', changed, { workId: 'work', versionId: next.id, projectId: 'image' });
       expect(store.work('new-work').source.versionId).toBe(next.id);
     }));
 });
 
-it('matches branch numbering for the approved 21-version prototype tree', () =>
+it('assigns sequential branch numbers only on explicit manual createBranch calls', () =>
   fixture((db, file) => {
     migrateGenerationVersions(db, file);
-    // This case checks tree numbering, not per-version disk durability.
-    // Batch writes while retaining the store's nested savepoints and every assertion.
     db.exec('BEGIN');
     db.exec(
       "CREATE TABLE projects(id TEXT PRIMARY KEY, deleted_at TEXT, image_path TEXT DEFAULT ''); INSERT INTO projects(id,deleted_at) VALUES ('synthetic-image','')",
     );
-    const store = createVersionStore(db),
-      versions = [];
-    const parents = [null, 1, 2, 3, 2, 5, 6, 4, 8, 1, 10, 9, 12, 11, 13, 8, 8, 17, 8, 8, 20];
-    const expected = [0, 0, 0, 0, 1, 1, 1, 0, 0, 2, 2, 0, 0, 2, 0, 3, 4, 4, 5, 6, 6];
-    for (let i = 0; i < parents.length; i++) {
-      const project = {
-        metadata: { prompt_raw: `synthetic_${i}`, negative_prompt: '', width: 832, height: 1216 },
-        prompt_structure: { characters: [] },
-      };
-      const v =
-        i === 0
-          ? store.ensure('prototype-tree', project)
-          : store.append({
-              workId: 'prototype-tree',
-              parentId: versions[parents[i] - 1].id,
-              project,
-              source: 'user',
-              image: { id: 'synthetic-image' },
-              seed: i,
-            });
-      versions.push(v);
-      expect(v.number).toBe(i + 1);
-      expect(v.branchName).toBe(expected[i] ? `分支 ${expected[i]}` : '主线');
-    }
+    const store = createVersionStore(db);
+    const project = (i) => ({
+      metadata: { prompt_raw: `synthetic_${i}`, negative_prompt: '', width: 832, height: 1216 },
+      prompt_structure: { characters: [] },
+    });
+    const root = store.ensure('prototype-tree', project(0));
+    const m1 = store.append({
+      workId: 'prototype-tree',
+      parentId: root.id,
+      project: project(1),
+      source: 'user',
+      image: { id: 'synthetic-image' },
+      seed: 1,
+    });
+    const m2 = store.append({
+      workId: 'prototype-tree',
+      parentId: root.id,
+      project: project(2),
+      source: 'user',
+      image: { id: 'synthetic-image' },
+      seed: 2,
+    });
+    expect(m1.branchName).toBe('主线');
+    expect(m2.branchName).toBe('主线');
+    const b1 = store.createBranch({
+      workId: 'prototype-tree',
+      parentId: m1.id,
+      imageId: 'synthetic-image',
+      project: project(3),
+    });
+    const b1Child = store.append({
+      workId: 'prototype-tree',
+      parentId: b1.id,
+      branchId: b1.branchId,
+      project: project(4),
+      source: 'user',
+      image: { id: 'synthetic-image' },
+      seed: 4,
+    });
+    const b2 = store.createBranch({
+      workId: 'prototype-tree',
+      parentId: b1Child.id,
+      imageId: 'synthetic-image',
+      project: project(5),
+      name: '深色实验',
+    });
+    expect(b1.branchName).toBe('分支 1');
+    expect(b1Child.branchId).toBe(b1.branchId);
+    expect(b1Child.branchName).toBe('分支 1');
+    expect(b2.branchNumber).toBe(2);
+    expect(b2.branchName).toBe('深色实验');
     db.exec('COMMIT');
   }));

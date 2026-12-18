@@ -111,6 +111,7 @@ export async function seed(directory, count, progress = () => {}, { compact = fa
       'version_images',
       'version_image_random',
       'version_image_variants',
+      'version_image_operations',
       'work_versions',
       'work_branch_names',
       'works',

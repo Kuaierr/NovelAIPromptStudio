@@ -95,6 +95,8 @@ const COMMAND_DESCRIPTIONS = {
   'version.open': '在工作台切换到指定版本（及可选的图片）。',
   'version.delete': '将指定版本（及后代或仅该版本 only:true）移入回收站，多版需 confirmed:true。',
   'version.apply-random': '将所选版本图片实际抽取的随机块内容写回当前草稿。',
+  'branch.create': '从指定版本及图片手动创建新分支（固定该图作为分支首个底图版本）并切换 HEAD 至该分支。',
+  'branch.switch': '将标签页当前工作分支（HEAD）切换到指定分支并打开其最新版本。',
   'branch.rename': '重命名指定分支。',
   'branch.delete': '将非主线分支及后代移入回收站（有子分支时先返回 needs_confirm）。',
   'branch.restore': '通过 undo 令牌恢复已删除的分支或版本。',

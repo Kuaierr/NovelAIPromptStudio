@@ -74,10 +74,14 @@ export function createProjectPurge(connection, origins) {
       if (!affected.has(version) || order.get(affected.get(version)) < order.get(project))
         affected.set(version, project);
     }
-    if (initial)
+    if (initial) {
       connection.exec(
         'DELETE FROM version_image_variants WHERE image_id NOT IN (SELECT id FROM version_images)',
       );
+      connection.exec(
+        'DELETE FROM version_image_operations WHERE image_id NOT IN (SELECT id FROM version_images)',
+      );
+    }
     initial = null;
     for (const id of ids) {
       for (const { token, version } of byProject.get(id) || []) {
@@ -98,7 +102,11 @@ export function createProjectPurge(connection, origins) {
       )
       .all(input))
       affect(row.version_id, row.project_id);
-    for (const table of ['version_image_random', 'version_image_variants'])
+    for (const table of [
+      'version_image_random',
+      'version_image_variants',
+      'version_image_operations',
+    ])
       connection.prepare(`DELETE FROM ${table} WHERE image_id IN (${images})`).run(input);
     connection
       .prepare('DELETE FROM version_images WHERE project_id IN (SELECT value FROM json_each(?))')

@@ -2,8 +2,10 @@ import { expect, it } from 'vitest';
 import {
   allCollapsibleFolderIds,
   ancestorFolderIds,
+  branchTone,
   buildVersionDirectory,
   createVersionTree,
+  listBranches,
 } from './versionTree';
 import type { WorkVersion } from '../shared/generation';
 
@@ -15,6 +17,7 @@ const makeVersion = (
   branchNumber: number,
   branchName: string,
   imageCount = 1,
+  extra: Partial<WorkVersion> = {},
 ): WorkVersion =>
   ({
     id,
@@ -29,6 +32,7 @@ const makeVersion = (
       deleted: false,
     })),
     project: { id: `${id}-root-proj` },
+    ...extra,
   }) as unknown as WorkVersion;
 
 it('preserves depth-first sibling order and last positions after reparenting', () => {
@@ -49,87 +53,120 @@ it('preserves depth-first sibling order and last positions after reparenting', (
   expect(next.descendants.get('a')?.map((v) => v.id)).toEqual(['a', 'c', 'd']);
 });
 
-it('builds a stable Scheme A directory tree without jumping selected branches to the bottom', () => {
+it('builds a stable explicit-branch directory tree with colored dashed rails and provenance tags', () => {
   const versions = [
     makeVersion('v1', null, 1, 'v1', 0, '主线', 0),
     makeVersion('v2', 'v1', 2, 'v1', 0, '主线', 2),
-    makeVersion('v3', 'v2', 3, 'v1', 0, '主线', 2),
-    makeVersion('v4', 'v3', 4, 'v1', 0, '主线', 2),
-    makeVersion('v5', 'v4', 5, 'v1', 0, '主线', 1),
-    makeVersion('v6', 'v3', 6, 'v6', 1, '夜景光影', 2),
-    makeVersion('v7', 'v6', 7, 'v6', 1, '夜景光影', 1),
-    makeVersion('v8', 'v6', 8, 'v8', 3, '赛博霓虹', 1),
-    makeVersion('v9', 'v3', 9, 'v9', 2, '雨天换装', 3),
+    makeVersion('v3', 'v1', 3, 'v1', 0, '主线', 2), // 留在主线，基于底图的不同操作
+    makeVersion('v6', 'v2', 4, 'v6', 1, '夜景光影', 0, {
+      isBranchBase: true,
+      branchBase: { sourceVersionId: 'v2', sourceImageId: 'v2-proj-0' },
+    }),
+    makeVersion('v7', 'v6', 5, 'v6', 1, '夜景光影', 1),
+    makeVersion('v8', 'v6', 6, 'v8', 3, '赛博霓虹', 0, {
+      isBranchBase: true,
+      branchBase: { sourceVersionId: 'v6', sourceImageId: 'v2-proj-0' },
+    }),
+    makeVersion('v9', 'v2', 7, 'v9', 2, '雨天换装', 0, {
+      isBranchBase: true,
+      branchBase: { sourceVersionId: 'v2', sourceImageId: 'v2-proj-1' },
+    }),
   ];
   const tree = createVersionTree(versions);
-  const keysFor = (currentId: string) =>
-    buildVersionDirectory(versions, tree, { currentId }).map((item) => item.key);
+  const keysFor = (currentId: string, activeBranchId?: string) =>
+    buildVersionDirectory(versions, tree, { currentId, activeBranchId }).map((item) => item.key);
 
+  // Branch order is pinned by branchNumber ascending (主线 -> 分支 1 -> 嵌套分支 3 -> 分支 2 -> 主线后续 v3)
   const expectedOrder = [
+    'trunk-v1',
     'ver-v1',
-    'trunk-v2',
     'ver-v2',
-    'ver-v3',
-    'dir-v4',
-    'ver-v4',
-    'ver-v5',
     'dir-v6',
     'ver-v6',
-    'dir-v7',
-    'ver-v7',
     'dir-v8',
     'ver-v8',
+    'ver-v7',
     'dir-v9',
     'ver-v9',
+    'ver-v3',
   ];
-  // Switching between main, branch 1, nested sub-branch 3, and branch 2 keeps exact DOM order!
-  for (const selected of ['v4', 'v6', 'v8', 'v9']) {
-    expect(keysFor(selected)).toEqual(expectedOrder);
+  for (const selected of ['v1', 'v2', 'v3', 'v6', 'v7', 'v8', 'v9']) {
+    expect(keysFor(selected, 'v1')).toEqual(expectedOrder);
+    expect(keysFor(selected, 'v6')).toEqual(expectedOrder);
+    expect(keysFor(selected, 'v8')).toEqual(expectedOrder);
   }
 
-  expect(allCollapsibleFolderIds(versions, tree)).toEqual(['v4', 'v6', 'v7', 'v8', 'v9']);
+  expect(branchTone(0)).toBe(0);
+  expect(branchTone(1)).toBe(1);
+  expect(branchTone(2)).toBe(2);
+  expect(branchTone(9)).toBe(1);
+  expect(allCollapsibleFolderIds(versions, tree)).toEqual(['v6', 'v9', 'v8']);
   expect(ancestorFolderIds(versions, tree, 'v8')).toEqual(['v8', 'v6']);
-  expect(ancestorFolderIds(versions, tree, 'v5')).toEqual(['v4']);
+  expect(ancestorFolderIds(versions, tree, 'v3')).toEqual([]);
 
-  // Collapsing folder dir-v6 hides v6, v7, v8 while keeping v4/v5 and v9 untouched.
+  const dir = buildVersionDirectory(versions, tree, { currentId: 'v3', activeBranchId: 'v6' });
+  // v3 stays in 主线 and records sourceVersion = v1 ("基于 原图/底图")
+  const v3Item = dir.find((i) => i.key === 'ver-v3');
+  expect(v3Item?.kind === 'version' && v3Item.sourceVersion?.id).toBe('v1');
+  expect(v3Item?.kind === 'version' && v3Item.rails).toEqual([
+    { branchId: 'v1', tone: 0, isHead: false, kind: 'end' },
+  ]);
+
+  // Nested branch v8 under v6 has 2 ancestor rails (v1 pass + v6 pass) + own rail (v8 end, tone 3)
+  const v8Folder = dir.find((i) => i.key === 'dir-v8');
+  expect(v8Folder?.kind === 'folder' && v8Folder.rails).toEqual([
+    { branchId: 'v1', tone: 0, isHead: false, kind: 'pass' },
+    {
+      branchId: 'v6',
+      tone: 1,
+      isHead: true,
+      kind: 'elbow',
+      childTone: 3,
+      childIsHead: false,
+    },
+  ]);
+  const v8Ver = dir.find((i) => i.key === 'ver-v8');
+  expect(v8Ver?.kind === 'version' && v8Ver.isBranchBase).toBe(true);
+  expect(v8Ver?.kind === 'version' && v8Ver.rails).toEqual([
+    { branchId: 'v1', tone: 0, isHead: false, kind: 'pass' },
+    { branchId: 'v6', tone: 1, isHead: true, kind: 'pass' },
+    { branchId: 'v8', tone: 3, isHead: false, kind: 'end' },
+  ]);
+
+  // Collapsing folder dir-v6 hides v6, v8, v7 while keeping v9 and v3 intact.
   const collapsed = buildVersionDirectory(versions, tree, {
-    currentId: 'v4',
+    currentId: 'v3',
+    activeBranchId: 'v1',
     collapsedFolders: new Set(['v6']),
   });
-  expect(collapsed.map((item) => item.key)).toEqual([
+  expect(collapsed.map((i) => i.key)).toEqual([
+    'trunk-v1',
     'ver-v1',
-    'trunk-v2',
     'ver-v2',
-    'ver-v3',
-    'dir-v4',
-    'ver-v4',
-    'ver-v5',
     'dir-v6',
     'dir-v9',
     'ver-v9',
+    'ver-v3',
   ]);
-  const collapsedDir = collapsed.find((item) => item.key === 'dir-v6');
-  expect(collapsedDir?.kind === 'folder' && collapsedDir.collapsed).toBe(true);
-  expect(collapsedDir?.kind === 'folder' && collapsedDir.versionCount).toBe(3);
 
-  // Active-path filter keeps ancestors and active continuation, hiding sibling branches.
+  // Active-path filter keeps HEAD branch (v6) and its ancestors (主线), hiding unrelated sibling v9 and nested v8.
   const filtered = buildVersionDirectory(versions, tree, {
-    currentId: 'v6',
+    currentId: 'v7',
+    activeBranchId: 'v6',
     filterMode: 'active-path',
   });
-  expect(filtered.map((item) => item.key)).toEqual([
+  expect(filtered.map((i) => i.key)).toEqual([
+    'trunk-v1',
     'ver-v1',
-    'trunk-v2',
     'ver-v2',
-    'ver-v3',
     'dir-v6',
     'ver-v6',
-    'dir-v7',
     'ver-v7',
+    'ver-v3',
   ]);
 });
 
-it('handles single root, linear main line, and forks directly on root', () => {
+it('handles single root, linear main line, and explicit branch list HEAD resolution', () => {
   const rootOnly = [makeVersion('r', null, 1, 'r', 0, '主线', 0)];
   expect(buildVersionDirectory(rootOnly, createVersionTree(rootOnly)).map((i) => i.key)).toEqual([
     'ver-r',
@@ -141,16 +178,21 @@ it('handles single root, linear main line, and forks directly on root', () => {
     makeVersion('b', 'a', 3, 'r', 0, '主线', 1),
   ];
   const linearDir = buildVersionDirectory(linear, createVersionTree(linear), { currentId: 'b' });
-  expect(linearDir.map((i) => i.key)).toEqual(['ver-r', 'trunk-a', 'ver-a', 'ver-b']);
+  expect(linearDir.map((i) => i.key)).toEqual(['trunk-r', 'ver-r', 'ver-a', 'ver-b']);
 
   const rootFork = [
     makeVersion('r', null, 1, 'r', 0, '主线', 0),
-    makeVersion('b1', 'r', 2, 'b1', 1, '分支 1', 1),
+    makeVersion('b1', 'r', 2, 'b1', 1, '分支 1', 0, { isBranchBase: true }),
     makeVersion('m1', 'r', 3, 'r', 0, '主线', 1),
   ];
-  // Main line is ALWAYS sorted before Branch 1 even if created later in the array.
+  const branches = listBranches(rootFork, createVersionTree(rootFork), 'b1');
+  expect(branches.map((b) => [b.branchId, b.isHead, b.tone])).toEqual([
+    ['r', false, 0],
+    ['b1', true, 1],
+  ]);
   const rootForkDir = buildVersionDirectory(rootFork, createVersionTree(rootFork), {
     currentId: 'b1',
+    activeBranchId: 'b1',
   });
-  expect(rootForkDir.map((i) => i.key)).toEqual(['ver-r', 'dir-m1', 'ver-m1', 'dir-b1', 'ver-b1']);
+  expect(rootForkDir.map((i) => i.key)).toEqual(['trunk-r', 'ver-r', 'dir-b1', 'ver-b1', 'ver-m1']);
 });

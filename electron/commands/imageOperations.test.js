@@ -315,7 +315,9 @@ it('replays the selected second image and its draws after partial failure, and r
     const sibling = await waitJob(
       (await call('generate.variations', { ...input, count: 1 }, 'ui')).id,
     );
-    expect(sibling.versionId).not.toBe(child.id);
+    // Repeated same-source variations in the same branch merge into the same version (no auto-branch).
+    expect(sibling.versionId).toBe(child.id);
+    expect(database.versions.get(child.id).images).toHaveLength(4);
     expect(database.versions.get(sibling.versionId).parentId).toBe(parent.id);
     expect((await call('workbench.get', { tabId })).tab.project.metadata.prompt_raw).toBe(
       'synthetic new draft',

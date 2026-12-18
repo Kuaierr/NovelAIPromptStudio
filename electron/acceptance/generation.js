@@ -376,22 +376,37 @@ async function runGenerationChecks({
   await e(`document.querySelector('[data-key="ver-${second.id}"]').click()`);
   await wait(
     `window.studio.invoke('workbench.get',{tabId:${JSON.stringify(tabId)}}).then(r=>r.data.tab.versionId===${JSON.stringify(second.id)})`,
-    '旧版切换写入后再改提示词',
+    '旧版切换写入后再从图片右键建分支',
+  );
+  // Right-click a thumbnail in second version -> "从这张图创建分支…"
+  await e(
+    `document.querySelector('[data-key="ver-${second.id}"] .ths > span:has(img)').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:200}))`,
+  );
+  await click('从这张图创建分支…', 'document.querySelector("[role=menu]:not(.leaving *)")');
+  await wait(
+    '!!document.querySelector("[role=dialog]:not(.leaving *) [aria-label=\'新分支名称\']")',
+  );
+  await click('创建并切换', 'document.querySelector("[role=dialog]:not(.leaving *)")');
+  await wait(
+    'document.querySelector(".versions .br-head")?.textContent.includes("分支 1") && !!document.querySelector(".versions .ver-branch-base")',
   );
   await invoke('prompt.set', { tabId, scope: 'base:prompt', text: 'rain, cloud, snow' });
   const branchJob = await invoke('generate.start', { tabId, count: 1 });
   await wait(
-    `window.studio.invoke('generate.status',{id:${JSON.stringify(branchJob.id)}}).then(r=>r.data.jobs[0]?.state==='completed'&&r.data.jobs[0].branchNotice==='已从第 2 版分出分支 1')`,
-    '分支生成完成并保留分叉结果',
+    `window.studio.invoke('generate.status',{id:${JSON.stringify(branchJob.id)}}).then(r=>r.data.jobs[0]?.state==='completed')`,
+    '手动分支生成完成并归入该分支',
   );
   await check(
-    '旧版生成分出固定编号分支并按主线置顶的目录树展示',
+    '手动建分支固定分支底图、使用彩色虚线目录线且主线置顶展示',
     `(()=>{
       const dirs=[...document.querySelectorAll('.versions [data-branch-folder]')];
       return document.querySelector('.versions .br-head')?.textContent.includes('分支 1') &&
-        dirs.length>=2 &&
-        dirs[0].textContent.includes('主线') &&
-        dirs[1].textContent.includes('分支 1') &&
+        !!document.querySelector('.versions .ver-trunk')?.textContent.includes('主线') &&
+        dirs.length===1 &&
+        dirs[0].textContent.includes('分支 1') &&
+        !!document.querySelector('.versions .ver-branch-base .ver-role.is-branch-base') &&
+        !!document.querySelector('.versions .ver-rail[data-branch-tone="0"]') &&
+        !!document.querySelector('.versions .ver-rail[data-branch-tone="1"]') &&
         !!document.querySelector('.versions .ver-root .ver-role');
     })()`,
   );
@@ -406,26 +421,38 @@ async function runGenerationChecks({
   const mainVersionId = (await invoke('version.list', { tabId })).versions.find(
     (v) => v.parentId === second.id && v.branchNumber === 0,
   ).id;
+  // Single-click mainline version previews it without changing strict Git HEAD.
   await e(`document.querySelector('[data-key="ver-${mainVersionId}"]').click()`);
+  await wait('!!document.querySelector(".versions .ver-head-note")');
   await check(
-    '切回主线后目录顺序不变且分支保留改名',
+    '单击浏览主线版本不改 HEAD，顶部保留当前分支提示',
+    `document.querySelector('.versions .br-head')?.textContent.includes('雪景') &&
+      !!document.querySelector('.versions .ver-head-note')?.textContent.includes('雪景')`,
+  );
+  // Double-click 主线 trunk header switches HEAD back to 主线 without reordering tree.
+  await e(
+    `document.querySelector('.versions .ver-trunk').dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))`,
+  );
+  await wait('document.querySelector(".versions .br-head")?.textContent.includes("主线")');
+  await check(
+    '双击主线切换 HEAD 后目录顺序不变且分支保留改名',
     `(()=>{
       const dirs=[...document.querySelectorAll('.versions [data-branch-folder]')];
       return document.querySelector('.versions .br-head')?.textContent.includes('主线') &&
-        dirs.length>=2 &&
-        dirs[0].textContent.includes('主线') &&
-        dirs[1].textContent.includes('雪景');
+        !document.querySelector('.versions .ver-head-note') &&
+        dirs.length===1 &&
+        dirs[0].textContent.includes('雪景');
     })()`,
   );
-  await e(`document.querySelectorAll('.versions [data-branch-folder]')[1].click()`);
+  await e(`document.querySelectorAll('.versions [data-branch-folder]')[0].click()`);
   await check(
     '分支目录支持点击折叠并在折叠态保留缩略图预览',
     `(()=>{
-      const dir=document.querySelectorAll('.versions [data-branch-folder]')[1];
+      const dir=document.querySelectorAll('.versions [data-branch-folder]')[0];
       return dir?.getAttribute('aria-expanded')==='false' && !!dir.querySelector('.ver-dir-ths img');
     })()`,
   );
-  await e(`document.querySelectorAll('.versions [data-branch-folder]')[1].click()`);
+  await e(`document.querySelectorAll('.versions [data-branch-folder]')[0].click()`);
   await e(
     `document.querySelector('.versions .ths > span:has(img)').dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:100,clientY:200}))`,
   );
@@ -862,7 +889,7 @@ async function runGenerationChecks({
       )
     );
   });
-  await call('version.open', { tabId: blankId, versionId: blankTree[0].id });
+  await call('branch.create', { tabId: blankId, versionId: blankTree[0].id });
   await call('prompt.set', {
     tabId: blankId,
     scope: 'base:prompt',

@@ -110,12 +110,22 @@ export function versionSignature(project) {
   ]);
 }
 
+export function operationMergeKey(operation) {
+  if (!operation || !operation.sourceProjectId) return null;
+  if (operation.kind === 'director' && operation.tool)
+    return `director:${operation.tool}:${operation.sourceProjectId}`;
+  if (['upscale', 'enhance', 'variations'].includes(operation.kind))
+    return `${operation.kind}:${operation.sourceProjectId}`;
+  return null;
+}
+
 export function createVersionStore(connection, hydrate = hydrateParameters, externalRevision) {
   let activeVersions = new Set();
   // Additive tables keep every existing snapshot readable without rewriting it.
   connection.exec(`
     CREATE TABLE IF NOT EXISTS version_image_random (image_id TEXT PRIMARY KEY, record_json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS version_image_variants (image_id TEXT PRIMARY KEY, variant TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS version_image_operations (image_id TEXT PRIMARY KEY, operation_json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS deferred_version_prunes (version_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS deleted_versions (version_id TEXT PRIMARY KEY, token TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS branch_undo (token TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -148,6 +158,11 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
     const image = originalImage(project);
     return image ? (image.deleted_at ? 'trashed' : 'library') : 'file';
   };
+  const branchBaseState = (project) => {
+    if (project.blank || !project.branchBase?.sourceImageId) return undefined;
+    const image = originalImage(project);
+    return image ? (image.deleted_at ? 'trashed' : 'library') : 'file';
+  };
   function* workOrigins() {
     const byId = new Set();
     const byPath = new Map();
@@ -176,10 +191,11 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
       .map(({ workId, name }) => ({ workId, name }));
   };
   const branchName = connection.prepare('SELECT name FROM work_branch_names WHERE branch_id=?');
-  const imageQuery = `SELECT vi.*, p.deleted_at, vr.variant, rr.record_json
+  const imageQuery = `SELECT vi.*, p.deleted_at, vr.variant, rr.record_json, vo.operation_json
     FROM version_images vi LEFT JOIN projects p ON p.id=vi.project_id
     LEFT JOIN version_image_variants vr ON vr.image_id=vi.id
-    LEFT JOIN version_image_random rr ON rr.image_id=vi.id`;
+    LEFT JOIN version_image_random rr ON rr.image_id=vi.id
+    LEFT JOIN version_image_operations vo ON vo.image_id=vi.id`;
   const imageRows = connection.prepare(`${imageQuery} WHERE vi.version_id=? ORDER BY vi.rowid`);
   const workImages = connection.prepare(`${imageQuery}
     JOIN work_versions v ON v.id=vi.version_id WHERE v.work_id=? ORDER BY vi.rowid`);
@@ -188,6 +204,7 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
     projectId: image.project_id,
     seed: image.seed,
     ...(image.variant !== null ? { variant: image.variant } : {}),
+    ...(image.operation_json ? { operation: JSON.parse(image.operation_json) } : {}),
     random: JSON.parse(image.record_json || 'null'),
     deleted: !!image.deleted_at,
     createdAt: image.created_at,
@@ -196,8 +213,13 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
     if (!row) return undefined;
     const snapshot = JSON.parse(row.snapshot_json);
     return {
-      ...(!row.parent_id ? { originState: originState(row.work_id, snapshot) } : {}),
+      ...(!row.parent_id
+        ? { originState: originState(row.work_id, snapshot) }
+        : snapshot.branchBase
+          ? { originState: branchBaseState(snapshot) }
+          : {}),
       isStart: row.number === 0 && !!snapshot.blank,
+      ...(snapshot.branchBase ? { isBranchBase: true, branchBase: snapshot.branchBase } : {}),
       id: row.id,
       workId: row.work_id,
       parentId: row.parent_id,
@@ -601,16 +623,53 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
       if (!first) throw new Error('分支不存在');
       if (!first.parent_id) throw new Error('原图和起点不可删除');
       if (!versionId && !first.branch_number) throw new Error('主线不可删除');
-      const rows = only
-        ? [decode(first)]
-        : connection
-            .prepare(
-              `WITH RECURSIVE tree(id) AS (
+      const firstSnapshot = JSON.parse(first.snapshot_json);
+      if (versionId && only && firstSnapshot.branchBase)
+        throw new Error('分支底图不可单独删除，请使用删除分支');
+      let rows;
+      if (only) {
+        rows = [decode(first)];
+      } else if (!versionId) {
+        const all = list(first.work_id);
+        const rawBranchById = new Map(
+          connection
+            .prepare('SELECT id, branch_id FROM work_versions WHERE work_id=?')
+            .all(first.work_id)
+            .map((r) => [r.id, r.branch_id]),
+        );
+        const removedBranches = new Set([first.branch_id]);
+        const removedIds = new Set();
+        let changed = true;
+        while (changed) {
+          changed = false;
+          for (const v of all) {
+            const rawB = rawBranchById.get(v.id);
+            if (removedBranches.has(rawB)) {
+              if (!removedIds.has(v.id)) {
+                removedIds.add(v.id);
+                changed = true;
+              }
+            } else if (v.branchNumber) {
+              const firstOfBranch = all.find((x) => x.branchId === v.branchId);
+              if (firstOfBranch && removedIds.has(firstOfBranch.parentId)) {
+                removedBranches.add(rawB);
+                removedIds.add(v.id);
+                changed = true;
+              }
+            }
+          }
+        }
+        rows = all.filter((v) => removedIds.has(v.id));
+      } else {
+        rows = connection
+          .prepare(
+            `WITH RECURSIVE tree(id) AS (
         SELECT id FROM work_versions WHERE id=? UNION ALL SELECT v.id FROM work_versions v JOIN tree t ON v.parent_id=t.id
       ) SELECT v.* FROM work_versions v JOIN tree t ON v.id=t.id WHERE v.id NOT IN (SELECT version_id FROM deleted_versions)`,
-            )
-            .all(first.id)
-            .map((row) => decode(row));
+          )
+          .all(first.id)
+          .map((row) => decode(row));
+      }
       return { rows, parent: get(visibleParent(first.parent_id)), images: trashImages(rows) };
     },
     pruneImages(projectIds, deferredIds = []) {
@@ -641,6 +700,7 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
           const v = get(id);
           if (
             !v?.parentId ||
+            v.isBranchBase ||
             v.images.some((i) => !i.deleted) ||
             (!directlyAffected.has(v.id) && visibleChild.get(v.id))
           )
@@ -789,17 +849,63 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
         return get(id);
       });
     },
+    createBranch({ workId, parentId, imageId = null, project, name = '', source = 'user' }) {
+      return atomic(() => {
+        const parent = get(parentId);
+        if (!parent || parent.workId !== workId) throw new Error('版本不存在');
+        const seq = connection
+          .prepare('SELECT version, branch FROM work_sequences WHERE work_id=?')
+          .get(workId);
+        const number = (seq?.version ?? 0) + 1;
+        const branchNumber = (seq?.branch ?? 0) + 1;
+        const id = crypto.randomUUID();
+        const trimmed = String(name || '').trim();
+        const baseProject = project || parent.project;
+        const snapshot = {
+          ...baseProject,
+          blank: !imageId && parent.isStart ? true : undefined,
+          operation: undefined,
+          branchBase: {
+            sourceVersionId: parent.id,
+            sourceImageId: imageId || null,
+          },
+        };
+        connection
+          .prepare('UPDATE work_sequences SET version=?, branch=? WHERE work_id=?')
+          .run(number, branchNumber, workId);
+        connection
+          .prepare('INSERT INTO work_versions VALUES (?,?,?,?,?,?,?,?,?)')
+          .run(
+            id,
+            workId,
+            parent.id,
+            number,
+            id,
+            branchNumber,
+            JSON.stringify(snapshot),
+            source,
+            new Date().toISOString(),
+          );
+        if (trimmed)
+          connection
+            .prepare('INSERT OR REPLACE INTO work_branch_names VALUES (?,?)')
+            .run(id, trimmed);
+        sharing.save(workId);
+        return get(id);
+      });
+    },
     append({
       workId,
       parentId,
+      branchId: requestedBranchId = undefined,
       project,
       source,
       image,
       seed,
-      versionId,
-      operation,
-      random,
-      variant,
+      versionId = undefined,
+      operation = undefined,
+      random = undefined,
+      variant = undefined,
     }) {
       if (operation?.kind === 'outpaint')
         project = {
@@ -813,18 +919,40 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
       return atomic(() => {
         const parent = get(parentId);
         if (!parent || parent.workId !== workId) throw new Error('版本不存在');
+        const versions = list(workId);
+        const requestedRawBranch = requestedBranchId
+          ? getAny(requestedBranchId)?.branchId || requestedBranchId
+          : null;
+        const targetBranchSample = requestedBranchId
+          ? versions.find(
+              (v) =>
+                v.branchId === requestedBranchId || getAny(v.id)?.branchId === requestedRawBranch,
+            )
+          : versions.find((v) => v.id === parent.id);
+        const branchSample =
+          targetBranchSample || versions.find((v) => v.id === parent.id) || parent;
+        const targetBranchId = branchSample.branchId;
+        const rawTargetBranchId = getAny(branchSample.id)?.branchId || parent.branchId;
+        const targetBranchNumber = branchSample.branchNumber;
+        const parentCanonicalBranch =
+          versions.find((v) => v.id === parent.id)?.branchId || parent.branchId;
+        const mergeKey = operationMergeKey(operation);
         let target = versionId
           ? get(versionId)
-          : !operation &&
-              !parent.isStart &&
-              !['trashed', 'removed'].includes(parent.originState) &&
-              source !== 'agent' &&
-              versionSignature(project) === versionSignature(parent.project)
-            ? parent
-            : null;
+          : mergeKey
+            ? versions.find(
+                (v) => v.branchId === targetBranchId && operationMergeKey(v.operation) === mergeKey,
+              ) || null
+            : !operation &&
+                !parent.isStart &&
+                !parent.isBranchBase &&
+                parentCanonicalBranch === targetBranchId &&
+                !['trashed', 'removed'].includes(parent.originState) &&
+                source !== 'agent' &&
+                versionSignature(project) === versionSignature(parent.project)
+              ? parent
+              : null;
         if (!target) {
-          const versions = list(workId),
-            children = versions.filter((v) => v.parentId === parent.id);
           const id = crypto.randomUUID();
           const last = connection
             .prepare('SELECT version FROM work_sequences WHERE work_id=?')
@@ -837,18 +965,14 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
             parent.number === 1 &&
             parent.project.savedFromId &&
             !parent.images.length &&
+            targetBranchNumber === 0 &&
             ['inpaint', 'outpaint'].includes(operation?.kind);
           if (firstRepaint)
             connection.prepare('UPDATE work_versions SET number=0 WHERE id=?').run(parent.id);
           const number = firstRepaint ? 1 : last + 1;
-          const branchNumber = children.length
-            ? connection.prepare('SELECT branch FROM work_sequences WHERE work_id=?').get(workId)
-                .branch + 1
-            : parent.branchNumber;
-          const branchId = children.length ? id : parent.branchId;
           connection
             .prepare('UPDATE work_sequences SET version=?, branch=MAX(branch,?) WHERE work_id=?')
-            .run(number, branchNumber, workId);
+            .run(number, targetBranchNumber, workId);
           connection
             .prepare('INSERT INTO work_versions VALUES (?,?,?,?,?,?,?,?,?)')
             .run(
@@ -856,8 +980,8 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
               workId,
               parentId,
               number,
-              branchId,
-              branchNumber,
+              rawTargetBranchId,
+              targetBranchNumber,
               JSON.stringify({ ...project, blank: undefined, operation }),
               source,
               new Date().toISOString(),
@@ -872,6 +996,10 @@ export function createVersionStore(connection, hydrate = hydrateParameters, exte
           connection
             .prepare('INSERT INTO version_image_variants VALUES (?,?)')
             .run(imageId, variant);
+        if (operation)
+          connection
+            .prepare('INSERT INTO version_image_operations VALUES (?,?)')
+            .run(imageId, JSON.stringify(operation));
         if (random?.blocks.length)
           connection
             .prepare('INSERT INTO version_image_random VALUES (?,?)')

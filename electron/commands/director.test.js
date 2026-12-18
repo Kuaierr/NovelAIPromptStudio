@@ -200,8 +200,30 @@ it('runs director commands with source snapshots, variants, billing, permissions
     const partial = (await call('version.list', { tabId })).versions.find(
       (v) => v.id === userResult.versionId,
     );
-    expect(partial.images.map((i) => i.variant)).toEqual(['masked', 'generated']);
-    expect(database.usage.list().at(-1)).toMatchObject({
+    // Repeated same-source bg-removal in the same branch merges into the existing bg-removal version.
+    expect(partial.images.map((i) => i.variant)).toEqual([
+      'masked',
+      'generated',
+      'blend',
+      'masked',
+      'generated',
+    ]);
+    expect(partial.branchNumber).toBe(0);
+    // Repeated same-source emotion merges into the existing emotion version with per-image metadata.
+    service.state.directorImages = 1;
+    const emo2 = await call(
+      'generate.director',
+      { ...input, tool: 'emotion', emotion: 'angry', prompt: '', defry: 2 },
+      'ui',
+    );
+    const emo2Done = await finish(emo2.id);
+    const emoVersion = (await call('version.list', { tabId })).versions.find(
+      (v) => v.id === emo2Done.versionId,
+    );
+    expect(emoVersion.id).toBe(direct.versionId || emo2Done.versionId);
+    expect(emoVersion.images.map((i) => i.operation?.emotion)).toEqual(['happy', 'angry']);
+    expect(emoVersion.branchNumber).toBe(0);
+    expect(database.usage.list().at(-2)).toMatchObject({
       images: 2,
       requestedImages: 3,
       anlas: 65,
@@ -217,7 +239,7 @@ it('runs director commands with source snapshots, variants, billing, permissions
     service.state.failNext = 500;
     const failed = await call('generate.director', { ...input, tool: 'lineart' }, 'ui');
     expect((await finish(failed.id)).state).toBe('failed');
-    expect(service.state.requests).toHaveLength(4);
+    expect(service.state.requests).toHaveLength(5);
     await call(
       'account.relay.save',
       { baseUrl: service.url + '/v1', key: 'acceptance-token' },
@@ -230,7 +252,7 @@ it('runs director commands with source snapshots, variants, billing, permissions
         message: '中转站不支持导演工具',
         details: { unavailable: '中转站不支持导演工具' },
       });
-    expect(service.state.requests).toHaveLength(4);
+    expect(service.state.requests).toHaveLength(5);
   } finally {
     await commands.close();
     await service.close();

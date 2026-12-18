@@ -81,7 +81,7 @@ async function fixture(run) {
     expect(job.error || job.state).toBe('completed');
     return job;
   };
-  const append = (workId, parentId, name) => {
+  const append = (workId, parentId, name, branchId) => {
     const project = createBlankProject({ name, width: 64, height: 64 });
     delete project.blank;
     project.id = `synthetic-${name}`;
@@ -90,12 +90,21 @@ async function fixture(run) {
     return database.versions.append({
       workId,
       parentId,
+      branchId,
       project,
       source: 'agent',
       image: project,
       seed: 1,
     });
   };
+  const createBranch = (workId, parentId, name = '', imageId = null) =>
+    database.versions.createBranch({
+      workId,
+      parentId,
+      imageId,
+      project: database.versions.get(parentId).project,
+      name,
+    });
   try {
     await run({
       services,
@@ -107,6 +116,7 @@ async function fixture(run) {
       dispatch,
       waitJob,
       append,
+      createBranch,
       events,
       store: commands.store,
       restart: async () => {
@@ -239,13 +249,15 @@ it('generates version one from an empty start and inherits the latest generated 
   }));
 
 it('deletes a nested subtree, cancels pending Agent jobs, preserves drafts, and durably restores names and numbers', () =>
-  fixture(async ({ call, dispatch, database, append, restart }) => {
+  fixture(async ({ call, dispatch, database, append, createBranch, restart }) => {
     const first = await call('workbench.new');
     const { workId, versionId: rootId, id: tabId } = first.tab;
     append(workId, rootId, 'main');
-    const branch = append(workId, rootId, 'branch');
-    const child = append(workId, branch.id, 'child');
-    const nested = append(workId, branch.id, 'nested');
+    const branchBase = createBranch(workId, rootId);
+    const branch = append(workId, branchBase.id, 'branch', branchBase.branchId);
+    const child = append(workId, branch.id, 'child', branchBase.branchId);
+    const nestedBase = createBranch(workId, branch.id);
+    const nested = append(workId, nestedBase.id, 'nested', nestedBase.branchId);
     await call('branch.rename', { branchId: branch.branchId, name: 'Synthetic branch' });
     await call('branch.rename', { branchId: nested.branchId, name: 'Synthetic nested' });
     await call('version.open', { tabId, versionId: nested.id });
@@ -260,11 +272,11 @@ it('deletes a nested subtree, cancels pending Agent jobs, preserves drafts, and 
     const confirm = await dispatch('branch.delete', { branchId: branch.branchId });
     expect(confirm.error).toMatchObject({
       code: 'needs_confirm',
-      details: { branches: 2, versions: 3, images: 3 },
+      details: { branches: 2, versions: 5, images: 3 },
     });
-    expect(database.versions.list(workId)).toHaveLength(5);
+    expect(database.versions.list(workId)).toHaveLength(7);
     const removed = await call('branch.delete', { branchId: branch.branchId, confirmed: true });
-    expect(removed).toMatchObject({ branches: 2, versions: 3, images: 3, cancelledJobs: 1 });
+    expect(removed).toMatchObject({ branches: 2, versions: 5, images: 3, cancelledJobs: 1 });
     expect((await call('generate.status', { id: pending.id })).jobs[0].state).toBe('canceled');
     const after = await call('workbench.get', { tabId });
     expect(after.tab.versionId).toBe(rootId);
@@ -290,16 +302,18 @@ it('deletes a nested subtree, cancels pending Agent jobs, preserves drafts, and 
   }));
 
 it('restores image ancestry, purges empty deleted ancestors and never reuses branch numbers', () =>
-  fixture(async ({ directory, call, dispatch, database, append, restart }) => {
+  fixture(async ({ directory, call, dispatch, database, append, createBranch, restart }) => {
     const { tab } = await call('workbench.new');
     append(tab.workId, tab.versionId, 'main');
-    const branch = append(tab.workId, tab.versionId, 'branch');
-    const leaf = append(tab.workId, branch.id, 'leaf');
+    const branchBase = createBranch(tab.workId, tab.versionId);
+    const branch = append(tab.workId, branchBase.id, 'branch', branchBase.branchId);
+    const leaf = append(tab.workId, branch.id, 'leaf', branchBase.branchId);
     const removed = await call('branch.delete', { branchId: branch.branchId });
-    expect(removed).toMatchObject({ branches: 1, versions: 2, images: 2 });
+    expect(removed).toMatchObject({ branches: 1, versions: 3, images: 2 });
     database.updateProjects([leaf.images[0].projectId], { deleted: false });
     expect(database.versions.get(leaf.id)).toBeDefined();
     expect(database.versions.get(branch.id)).toBeDefined();
+    expect(database.versions.get(branchBase.id)).toBeDefined();
     expect(database.versions.get(branch.id).images[0].deleted).toBe(true);
     const again = await call('branch.delete', { branchId: branch.branchId });
     database.deleteProject(leaf.images[0].projectId);
@@ -308,7 +322,9 @@ it('restores image ancestry, purges empty deleted ancestors and never reuses bra
     const raw = new DatabaseSync(path.join(directory, 'studio.sqlite'), { readOnly: true });
     try {
       expect(
-        raw.prepare('SELECT id FROM work_versions WHERE id IN (?,?)').all(branch.id, leaf.id),
+        raw
+          .prepare('SELECT id FROM work_versions WHERE id IN (?,?,?)')
+          .all(branchBase.id, branch.id, leaf.id),
       ).toEqual([]);
       expect(raw.prepare('SELECT version_id FROM deleted_versions').all()).toEqual([]);
     } finally {
@@ -316,16 +332,18 @@ it('restores image ancestry, purges empty deleted ancestors and never reuses bra
     }
     expect((await dispatch('branch.restore', { undo: again.undo })).ok).toBe(false);
     await restart();
-    const fresh = append(tab.workId, tab.versionId, 'fresh');
+    const fresh = createBranch(tab.workId, tab.versionId, 'fresh');
     expect(fresh.branchNumber).toBeGreaterThan(branch.branchNumber);
     expect(fresh.number).toBeGreaterThan(leaf.number);
   }));
 
 it('refuses deletion while generation is active anywhere in the subtree', () =>
-  fixture(async ({ call, dispatch, database, append, service, waitJob }) => {
+  fixture(async ({ call, dispatch, database, append, createBranch, service, waitJob }) => {
     const { tab } = await call('workbench.new', { width: 64, height: 64 });
     append(tab.workId, tab.versionId, 'main');
-    const branch = append(tab.workId, tab.versionId, 'branch');
+    const branchBase = createBranch(tab.workId, tab.versionId);
+    const branch = append(tab.workId, branchBase.id, 'branch', branchBase.branchId);
+    await call('branch.switch', { tabId: tab.id, branchId: branch.branchId });
     await call('version.open', { tabId: tab.id, versionId: branch.id });
     await call('account.save', { token: 'acceptance-token' }, 'ui');
     service.state.holdAt = 1;
@@ -343,12 +361,14 @@ it('refuses deletion while generation is active anywhere in the subtree', () =>
   }));
 
 it('preserves shared images in surviving branches and purges a deleted version only after its last image', () =>
-  fixture(async ({ directory, call, database, append }) => {
+  fixture(async ({ directory, call, database, append, createBranch }) => {
     const { tab } = await call('workbench.new');
     const main = append(tab.workId, tab.versionId, 'main');
+    const sharedBase = createBranch(tab.workId, tab.versionId);
     const shared = database.versions.append({
       workId: tab.workId,
-      parentId: tab.versionId,
+      parentId: sharedBase.id,
+      branchId: sharedBase.branchId,
       project: main.project,
       source: 'agent',
       image: database.loadProject(main.images[0].projectId),
@@ -359,10 +379,11 @@ it('preserves shared images in surviving branches and purges a deleted version o
     expect(database.loadProject(main.images[0].projectId).deleted_at).toBe('');
     expect((await database.loadLibraryCards())[0].version_number).toBe(main.number);
     await call('branch.restore', { undo: deletedShared.undo });
-    const other = append(tab.workId, shared.id, 'other');
+    const other = append(tab.workId, shared.id, 'other', sharedBase.branchId);
     database.versions.append({
       workId: tab.workId,
       parentId: shared.id,
+      branchId: sharedBase.branchId,
       project: other.project,
       source: 'agent',
       image: database.loadProject(main.images[0].projectId),
@@ -379,13 +400,16 @@ it('preserves shared images in surviving branches and purges a deleted version o
       database.deleteProject(main.images[0].projectId);
       expect(raw.prepare('SELECT id FROM work_versions WHERE id=?').get(other.id)).toBeUndefined();
       expect(raw.prepare('SELECT id FROM work_versions WHERE id=?').get(shared.id)).toBeUndefined();
+      expect(
+        raw.prepare('SELECT id FROM work_versions WHERE id=?').get(sharedBase.id),
+      ).toBeUndefined();
     } finally {
       raw.close();
     }
   }));
 
 it('deletes mainline versions with confirmation, cancels pending jobs and restores their subtree', () =>
-  fixture(async ({ call, dispatch, database, append, restart }) => {
+  fixture(async ({ call, dispatch, database, append, createBranch, restart }) => {
     const { tab } = await call('workbench.new');
     const first = append(tab.workId, tab.versionId, 'linear-first');
     const second = append(tab.workId, first.id, 'linear-second');
@@ -393,7 +417,8 @@ it('deletes mainline versions with confirmation, cancels pending jobs and restor
       code: 'needs_confirm',
       details: { versions: 2, branches: 0, images: 2 },
     });
-    const fork = append(tab.workId, first.id, 'linear-fork');
+    const forkBase = createBranch(tab.workId, first.id);
+    const fork = append(tab.workId, forkBase.id, 'linear-fork', forkBase.branchId);
     expect((await dispatch('version.delete', { versionId: tab.versionId })).error.code).toBe(
       'invalid_input',
     );
@@ -404,7 +429,7 @@ it('deletes mainline versions with confirmation, cancels pending jobs and restor
     const confirm = await dispatch('version.delete', { versionId: first.id });
     expect(confirm.error).toMatchObject({
       code: 'needs_confirm',
-      details: { versions: 3, branches: 1, images: 3 },
+      details: { versions: 4, branches: 1, images: 3 },
     });
     await call('version.open', { tabId: tab.id, versionId: second.id });
     await call('prompt.set', {
@@ -416,7 +441,7 @@ it('deletes mainline versions with confirmation, cancels pending jobs and restor
     await call('account.save', { token: 'acceptance-token' }, 'ui');
     const pending = await call('generate.queue', { tabId: tab.id, count: 1 });
     const removed = await call('version.delete', { versionId: first.id, confirmed: true });
-    expect(removed).toMatchObject({ versions: 3, branches: 1, images: 3, cancelledJobs: 1 });
+    expect(removed).toMatchObject({ versions: 4, branches: 1, images: 3, cancelledJobs: 1 });
     expect((await call('generate.status', { id: pending.id })).jobs[0].state).toBe('canceled');
     expect((await call('workbench.get', { tabId: tab.id })).tab).toMatchObject({
       versionId: tab.versionId,
@@ -425,7 +450,7 @@ it('deletes mainline versions with confirmation, cancels pending jobs and restor
     expect(database.versions.list(tab.workId)).toHaveLength(1);
     await restart();
     await call('branch.restore', { undo: removed.undo });
-    expect(database.versions.list(tab.workId)).toHaveLength(4);
+    expect(database.versions.list(tab.workId)).toHaveLength(5);
     expect(database.versions.get(fork.id).branchId).toBe(fork.branchId);
     const single = await call('version.delete', { versionId: second.id });
     expect(single).toMatchObject({ versions: 1, branches: 0, images: 1 });
@@ -544,15 +569,16 @@ it('prunes empty leaves and ancestors after image trash, preserves drafts and re
     expect(database.versions.get(tab.versionId)).toBeDefined();
   }));
 
-it('keeps versions with another image or child and removes the last version of a named branch', () =>
-  fixture(async ({ call, database, append }) => {
+it('keeps versions with another image or child and preserves a named branch base when its generated version is trashed', () =>
+  fixture(async ({ call, database, append, createBranch }) => {
     const { tab } = await call('workbench.new');
     const main = append(tab.workId, tab.versionId, 'kept-main');
-    const branch = append(tab.workId, tab.versionId, 'one-branch');
-    database.versions.rename(branch.branchId, 'Synthetic named branch');
+    const branchBase = createBranch(tab.workId, tab.versionId, 'Synthetic named branch');
+    const branch = append(tab.workId, branchBase.id, 'one-branch', branchBase.branchId);
     database.versions.append({
       workId: tab.workId,
-      parentId: tab.versionId,
+      parentId: branchBase.id,
+      branchId: branchBase.branchId,
       versionId: branch.id,
       project: branch.project,
       source: 'agent',
@@ -572,7 +598,12 @@ it('keeps versions with another image or child and removes the last version of a
       workName: tab.displayName,
       number: branch.number,
       branchName: 'Synthetic named branch',
-      lastOfBranch: true,
+      lastOfBranch: false,
+    });
+    // The branch's pinned base version survives even after all generated versions on it are trashed.
+    expect(database.versions.get(branchBase.id)).toMatchObject({
+      isBranchBase: true,
+      branchName: 'Synthetic named branch',
     });
     database.updateProjects([main.images[0].projectId, branch.images[0].projectId], {
       deleted: false,
@@ -733,12 +764,15 @@ it('deletes only one fork version, preserves lineage and images, and restores in
   }));
 
 it('retains branch identity on the surviving first version and moves drafts to the visible parent', () =>
-  fixture(async ({ call, database, append }) => {
+  fixture(async ({ call, dispatch, database, append, createBranch }) => {
     const { tab } = await call('workbench.new');
     const main = append(tab.workId, tab.versionId, 'only-main');
-    const fork = append(tab.workId, tab.versionId, 'only-branch');
-    const tail = append(tab.workId, fork.id, 'only-tail');
-    await call('branch.rename', { branchId: fork.id, name: 'Synthetic branch' });
+    const forkBase = createBranch(tab.workId, tab.versionId, 'Synthetic branch');
+    const fork = append(tab.workId, forkBase.id, 'only-branch', forkBase.branchId);
+    const tail = append(tab.workId, fork.id, 'only-tail', forkBase.branchId);
+    expect((await dispatch('version.delete', { versionId: forkBase.id, only: true })).ok).toBe(
+      false,
+    );
     await call('version.open', { tabId: tab.id, versionId: fork.id });
     await call('prompt.set', {
       tabId: tab.id,
@@ -748,14 +782,14 @@ it('retains branch identity on the surviving first version and moves drafts to t
     const draft = (await call('workbench.get', { tabId: tab.id })).tab.project;
     const deleted = await call('version.delete', { versionId: fork.id, only: true });
     expect((await call('workbench.get', { tabId: tab.id })).tab).toMatchObject({
-      versionId: tab.versionId,
+      versionId: forkBase.id,
       project: draft,
     });
     expect(database.versions.list(tab.workId).find((v) => v.id === tail.id)).toMatchObject({
-      branchId: tail.id,
-      branchNumber: fork.branchNumber,
+      branchId: forkBase.branchId,
+      branchNumber: forkBase.branchNumber,
       branchName: 'Synthetic branch',
-      parentId: tab.versionId,
+      parentId: forkBase.id,
     });
     await call('branch.rename', { branchId: tail.id, name: 'Renamed synthetic' });
     await call('branch.restore', { undo: deleted.undo });
@@ -763,6 +797,7 @@ it('retains branch identity on the surviving first version and moves drafts to t
     await call('version.delete', { versionId: fork.id, only: true });
     await call('branch.delete', { branchId: tail.id });
     expect(database.versions.get(tail.id)).toBeUndefined();
+    expect(database.versions.get(forkBase.id)).toBeUndefined();
     expect(database.versions.get(main.id)).toBeDefined();
   }));
 
@@ -977,16 +1012,17 @@ it('requires all signature fields, including a hash when size and modification t
   }));
 
 it('prunes an intermediate fork through library trash, keeps raw lineage, and restores images independently', () =>
-  fixture(async ({ call, database, append, directory }) => {
+  fixture(async ({ call, database, append, createBranch }) => {
     const { tab } = await call('workbench.new');
     const first = append(tab.workId, tab.versionId, 'prune-first');
     const middle = append(tab.workId, first.id, 'prune-middle');
     const last = append(tab.workId, middle.id, 'prune-last');
-    const fork = append(tab.workId, middle.id, 'prune-fork');
+    const forkBase = createBranch(tab.workId, middle.id);
+    const fork = append(tab.workId, forkBase.id, 'prune-fork', forkBase.branchId);
     await call('version.open', { tabId: tab.id, versionId: middle.id });
     await call('library.trash', { ids: [middle.images[0].projectId] });
     expect(database.versions.get(middle.id)).toBeUndefined();
-    for (const v of [last, fork]) {
+    for (const v of [last, forkBase]) {
       expect(database.versions.get(v.id)).toMatchObject({ parentId: first.id, project: v.project });
       expect(database.versions.getAny(v.id).parentId).toBe(middle.id);
     }
@@ -1005,19 +1041,19 @@ it('prunes an intermediate fork through library trash, keeps raw lineage, and re
       versionId: first.id,
       project: draft,
     });
-    const branchNext = append(tab.workId, fork.id, 'prune-branch-next');
-    database.versions.rename(fork.id, 'Synthetic retained branch');
+    const branchNext = append(tab.workId, fork.id, 'prune-branch-next', forkBase.branchId);
+    database.versions.rename(forkBase.branchId, 'Synthetic retained branch');
     const branchTrash = await call('library.trash', { ids: [fork.images[0].projectId] });
     expect(branchTrash.versions[0].lastOfBranch).toBe(false);
     expect(database.versions.list(tab.workId).find((v) => v.id === branchNext.id)).toMatchObject({
-      branchId: branchNext.id,
+      branchId: forkBase.branchId,
       branchName: 'Synthetic retained branch',
-      branchNumber: fork.branchNumber,
+      branchNumber: forkBase.branchNumber,
     });
     database.updateProjects([fork.images[0].projectId], { deleted: false });
     expect(database.versions.get(middle.id)).toBeUndefined();
     database.updateProjects([middle.images[0].projectId], { deleted: false });
-    expect(database.versions.get(fork.id).parentId).toBe(middle.id);
+    expect(database.versions.get(forkBase.id).parentId).toBe(middle.id);
   }));
 
 it('protects queued version targets during cancellation undo', () =>
@@ -1437,10 +1473,11 @@ it('queues multiple snapshots from the selected version while generating without
 it.each(['branch.delete', 'version.delete', 'single', 'library.trash'])(
   'keeps an edited draft writable across %s and Agent reads',
   (operation) =>
-    fixture(async ({ call, dispatch, services, append, database }) => {
+    fixture(async ({ call, dispatch, services, append, createBranch, database }) => {
       const { tab } = await call('workbench.new');
       append(tab.workId, tab.versionId, 'main');
-      const fork = append(tab.workId, tab.versionId, 'fork');
+      const forkBase = createBranch(tab.workId, tab.versionId);
+      const fork = append(tab.workId, forkBase.id, 'fork', forkBase.branchId);
       await call('version.open', { tabId: tab.id, versionId: fork.id });
       await call('prompt.set', {
         tabId: tab.id,
@@ -1477,7 +1514,7 @@ it.each(['branch.delete', 'version.delete', 'single', 'library.trash'])(
               ? await call(operation, { ids: [fork.images[0].projectId] })
               : await call('version.delete', { versionId: fork.id, only: operation === 'single' });
         expect(connection.current.tabs[0]).toMatchObject({
-          versionId: tab.versionId,
+          versionId: operation === 'branch.delete' ? tab.versionId : forkBase.id,
           project: draft,
           originalProject: tab.project,
         });
@@ -1502,6 +1539,70 @@ it.each(['branch.delete', 'version.delete', 'single', 'library.trash'])(
       }
     }),
 );
+
+it('creates manual Git-style branches from a specific image with a pinned base version and strict HEAD checkout', () =>
+  fixture(async ({ directory, call, database, waitJob }) => {
+    const [file] = await createWorkbenchFixtures(directory, { sizes: [[64, 64]] });
+    const image = await readWorkbenchImage(file);
+    database.insertProject(image);
+    const opened = (await call('workbench.open', { libraryId: image.id })).tab;
+    const rootList = (await call('version.list', { tabId: opened.id })).versions;
+    const root = rootList[0];
+    await call('account.save', { token: 'acceptance-token' }, 'ui');
+    await call('prompt.set', { tabId: opened.id, scope: 'base:prompt', text: 'mainline gen' });
+    const genMain = await waitJob(
+      (await call('generate.start', { tabId: opened.id, count: 2 }, 'ui')).id,
+    );
+    const secondImageId = genMain.images[1];
+
+    // Create a branch explicitly from the 2nd image of version 2 -> pinned as the branch's first base version.
+    const created = await call(
+      'branch.create',
+      { tabId: opened.id, versionId: genMain.versionId, imageId: secondImageId, name: '角色精修' },
+      'ui',
+    );
+    expect(created.branch).toMatchObject({
+      number: 1,
+      name: '角色精修',
+      sourceImageId: secondImageId,
+    });
+    expect(created.tab.activeBranchId).toBe(created.branch.id);
+    expect(created.tab.versionId).toBe(created.branch.baseVersionId);
+    expect(created.tab.versionImageId).toBe(secondImageId);
+
+    const baseVer = database.versions.get(created.branch.baseVersionId);
+    expect(baseVer.isBranchBase).toBe(true);
+    expect(baseVer.images).toEqual([]);
+    expect(baseVer.project.id).toBe(secondImageId);
+
+    // Single-opening a mainline version previews it WITHOUT changing strict Git HEAD.
+    const previewMain = await call('version.open', { tabId: opened.id, versionId: root.id }, 'ui');
+    expect(previewMain.tab.versionId).toBe(root.id);
+    expect(previewMain.tab.activeBranchId).toBe(created.branch.id);
+
+    // Generating while HEAD is on 角色精修 writes into 角色精修 without auto-creating a new branch.
+    await call('prompt.set', { tabId: opened.id, scope: 'base:prompt', text: 'branch gen' });
+    const genBranch = await waitJob(
+      (await call('generate.start', { tabId: opened.id, count: 1 }, 'ui')).id,
+    );
+    const branchChild = database.versions.get(genBranch.versionId);
+    expect(branchChild.branchId).toBe(created.branch.id);
+    expect(branchChild.branchName).toBe('角色精修');
+
+    // Explicitly switching HEAD back to 主线 opens mainline tip and updates activeBranchId.
+    const backToMain = await call(
+      'branch.switch',
+      { tabId: opened.id, branchId: root.branchId },
+      'ui',
+    );
+    expect(backToMain.tab.activeBranchId).toBe(root.branchId);
+    expect(backToMain.tab.versionId).toBe(genMain.versionId);
+
+    // Deleting the branch never trashes the source image still owned by mainline version 2.
+    const deleted = await call('branch.delete', { branchId: created.branch.id }, 'ui');
+    expect(deleted.images).toBe(1);
+    expect(database.loadProject(secondImageId).deleted_at).toBe('');
+  }));
 
 it('serializes automatic purge, manual purge and restore while read-only trash IPC remains responsive', () =>
   fixture(async ({ database, directory, call, services }) => {

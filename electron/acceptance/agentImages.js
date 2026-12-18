@@ -181,15 +181,18 @@ export async function agentImageChecks({ h, call, directory, database }) {
       `Agent ${operation} 经界面确认后结束`,
     );
     const done = (await call('generate.status', { id: job.id })).jobs[0];
-    count++;
-    await h.check(`093 Agent ${operation} 完成新增版本且舞台不切换`, async () => {
+    const mergedIntoExisting = operation === 'enhance';
+    if (!mergedIntoExisting) count++;
+    await h.check(`093 Agent ${operation} 完成版本更新且舞台不切换`, async () => {
       const after = (await call('workbench.get', { tabId })).tab;
+      const version = database.versions.get(done.versionId);
       return (
         done.state === 'completed' &&
         (await call('version.list', { tabId })).versions.length === count &&
+        (!mergedIntoExisting || (version?.images.length ?? 0) >= 2) &&
         after.versionImageId === current.versionImageId &&
         after.versionId === current.versionId &&
-        database.versions.get(done.versionId)?.source === 'agent' &&
+        version?.source === 'agent' &&
         (await h.evaluate(
           `document.querySelector('img[data-stage]:not(.leaving)')?.getAttribute('src')===${JSON.stringify(stage)}`,
         ))

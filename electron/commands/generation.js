@@ -239,6 +239,21 @@ export function generationCommands({
     }
     return price;
   }
+  function resolveActiveBranchId(current, workId, fallback) {
+    const list = versions.list(workId);
+    if (current.activeBranchId) {
+      const raw = versions.getAny(current.activeBranchId)?.branchId || current.activeBranchId;
+      const matched = list.find(
+        (v) => v.branchId === current.activeBranchId || versions.getAny(v.id)?.branchId === raw,
+      );
+      if (matched) return matched.branchId;
+    }
+    const sample =
+      (fallback && list.find((v) => v.id === fallback.id)) ||
+      (current.versionId && list.find((v) => v.id === current.versionId)) ||
+      list[0];
+    return sample?.branchId || fallback?.branchId;
+  }
   async function ensure(current, opening = false) {
     if (!current.project) throw new CommandError('not_found', '图片不存在');
     const workId = current.workId || current.id;
@@ -256,7 +271,7 @@ export function generationCommands({
       current.workOrigin || null,
     );
     if (!current.workId) {
-      Object.assign(current, { workId, versionId: root.id });
+      Object.assign(current, { workId, versionId: root.id, activeBranchId: root.branchId });
       if (!opening) {
         const session = store.snapshot();
         await store.save({
@@ -265,6 +280,12 @@ export function generationCommands({
         });
       }
       versions.touch(workId, root.id);
+    } else if (!current.activeBranchId) {
+      current.activeBranchId = resolveActiveBranchId(
+        current,
+        workId,
+        versions.get(current.versionId) || root,
+      );
     }
     return versions.get(current.versionId) || root;
   }
@@ -617,6 +638,7 @@ export function generationCommands({
         const version = versions.append({
           workId: job.workId,
           parentId: job.parentId,
+          branchId: job.branchId,
           project: versionProject,
           source: job.source,
           image,
@@ -643,8 +665,6 @@ export function generationCommands({
         usage.attachVersion(job.id, version.id);
         protectJobs(queue.retainedJobs());
         services.database.refreshGeneratedCards();
-        if (version.branchId === version.id && version.branchNumber && job.completed === 0)
-          job.branchNotice = `已从第 ${versions.get(job.parentId).number} 版分出分支 ${version.branchNumber}`;
         const session = store.draft(job.tabId),
           current = session.tabs.find((t) => t.id === job.tabId);
         if (current && job.source === 'user' && job.completed === 0 && imageIndex === 0) {
@@ -737,12 +757,17 @@ export function generationCommands({
       version = versions.get(input.versionId);
     if (!version || version.workId !== parent.workId)
       throw new CommandError('not_found', '版本不存在');
+    const isBaseNode = !version.parentId || !!version.isBranchBase;
     const image =
-      !version.parentId && input.imageId === version.project.id
+      isBaseNode && input.imageId === version.project.id
         ? null
         : version.images.find((i) => i.projectId === input.imageId && !i.deleted) ||
           version.images.find((i) => !i.deleted);
-    const p = image ? services.database.loadProject(image.projectId) : version.project;
+    const p = image
+      ? services.database.loadProject(image.projectId)
+      : version.isBranchBase && version.project.id
+        ? services.database.loadProject(version.project.id) || version.project
+        : version.project;
     const snapshot = {
       ...version.project,
       blank: image ? undefined : version.project.blank,
@@ -760,6 +785,7 @@ export function generationCommands({
         extra_json: p.metadata.extra_json,
       },
     };
+    const nextActiveBranchId = resolveActiveBranchId(current, version.workId, version);
     const session = store.draft(current.id),
       next = session.tabs.find((t) => t.id === current.id);
     Object.assign(next, {
@@ -769,7 +795,9 @@ export function generationCommands({
       project: snapshot,
       originalProject: structuredClone(snapshot),
       versionId: version.id,
-      versionImageId: image?.projectId || (!version.parentId ? version.project.id : ''),
+      versionImageId:
+        image?.projectId || (isBaseNode && !version.project.blank ? version.project.id : ''),
+      activeBranchId: nextActiveBranchId,
       revision: (current.revision || 0) + 1,
     });
     await store.save(session);
@@ -778,10 +806,22 @@ export function generationCommands({
     return full(next);
   }
   function retreatTabs(session, ids, parent) {
+    const liveBranches = new Set(versions.list(parent.workId).map((v) => v.branchId));
     for (const current of session.tabs) {
+      if (
+        current.workId === parent.workId &&
+        current.activeBranchId &&
+        (ids.has(current.activeBranchId) || !liveBranches.has(current.activeBranchId))
+      ) {
+        current.activeBranchId = parent.branchId;
+      }
       if (!ids.has(current.versionId)) continue;
       current.versionId = parent.id;
-      current.versionImageId = parent.images.find((i) => !i.deleted)?.projectId || '';
+      current.versionImageId =
+        parent.images.find((i) => !i.deleted)?.projectId ||
+        ((!parent.parentId || parent.isBranchBase) && !parent.project.blank
+          ? parent.project.id || ''
+          : '');
       const image = current.versionImageId && services.database.loadProject(current.versionImageId);
       current.originalProject = structuredClone({
         ...parent.project,
@@ -926,11 +966,38 @@ export function generationCommands({
   }
   async function sourceFor(input) {
     const current = tab(input.tabId);
-    await ensure(current);
+    const currentVersion = await ensure(current);
     let imageId = input.imageId;
-    let parent = versions.forImage(imageId, current.workId);
+    const list = versions.list(current.workId);
+    let parent = null;
+    if (
+      imageId &&
+      currentVersion &&
+      (((!currentVersion.parentId || currentVersion.isBranchBase) &&
+        (currentVersion.project.id === imageId || currentVersion.project.savedFromId === imageId) &&
+        !['removed', 'trashed'].includes(currentVersion.originState)) ||
+        currentVersion.images.some((i) => i.projectId === imageId && !i.deleted))
+    ) {
+      parent = currentVersion;
+      if (currentVersion.project.savedFromId === imageId) imageId = currentVersion.project.id;
+    }
+    if (!parent && imageId) {
+      const activeBranch = resolveActiveBranchId(current, current.workId, currentVersion);
+      const branchBase = list.find(
+        (v) =>
+          v.branchId === activeBranch &&
+          v.isBranchBase &&
+          (v.project.id === imageId || v.project.savedFromId === imageId) &&
+          !['removed', 'trashed'].includes(v.originState),
+      );
+      if (branchBase) {
+        parent = branchBase;
+        if (branchBase.project.savedFromId === imageId) imageId = branchBase.project.id;
+      }
+    }
+    if (!parent) parent = versions.forImage(imageId, current.workId);
     if (!parent) {
-      const root = versions.list(current.workId)[0];
+      const root = list[0];
       if (
         imageId &&
         root &&
@@ -1111,6 +1178,7 @@ export function generationCommands({
       tabId: current.id,
       workId: parent.workId,
       parentId: parent.id,
+      branchId: resolveActiveBranchId(current, parent.workId, parent),
       // Keep the source project for pending original saves; the submitted draft is in operation.prompt.
       project: parent.project,
       request: prepared.request,
@@ -1355,6 +1423,7 @@ export function generationCommands({
         tabId: current.id,
         workId: parent.workId,
         parentId: parent.id,
+        branchId: resolveActiveBranchId(current, parent.workId, parent),
         project: withPromptTemplate(parent.project, current.project),
         request: prepared.request,
         count: 1,
@@ -1528,7 +1597,9 @@ export function generationCommands({
       const next = createWorkbenchTab(project);
       next.revision = 0;
       next.workId = next.id;
-      next.versionId = versions.ensure(next.id, project).id;
+      const root = versions.ensure(next.id, project);
+      next.versionId = root.id;
+      next.activeBranchId = root.branchId;
       const session = store.draft();
       session.tabs.push(next);
       if (caller.source !== 'agent') session.activeTabId = next.id;
@@ -1730,6 +1801,7 @@ export function generationCommands({
         tabId: current.id,
         workId: parent.workId,
         parentId: parent.id,
+        branchId: resolveActiveBranchId(current, parent.workId, parent),
         ...pendingOriginal(parent.workId),
         project: { ...current.project, nsfw: services.database.nsfw.state(current.project) },
         operation: current.project.references?.base ? 'img2img' : undefined,
@@ -1833,6 +1905,7 @@ export function generationCommands({
         next.identity = `work:${input.workId}`;
         next.workId = input.workId;
         next.versionId = target.id;
+        next.activeBranchId = target.branchId;
         session.tabs.push(next);
       }
       session.activeTabId = next.id;
@@ -1845,6 +1918,125 @@ export function generationCommands({
       emit();
       publish();
       return { name };
+    },
+    'branch.create': async (input, caller) => {
+      const current = tab(input.tabId);
+      revision(input.expectedRevision, current.revision || 0);
+      unlocked(input);
+      const currentVersion = await ensure(current);
+      const sourceVersion = input.versionId ? versions.get(input.versionId) : currentVersion;
+      if (!sourceVersion || sourceVersion.workId !== current.workId)
+        throw new CommandError('not_found', '版本不存在');
+      let imageId = input.imageId;
+      if (imageId) {
+        const validOnSource =
+          sourceVersion.images.some((i) => i.projectId === imageId && !i.deleted) ||
+          ((!sourceVersion.parentId || sourceVersion.isBranchBase) &&
+            (sourceVersion.project.id === imageId ||
+              sourceVersion.project.savedFromId === imageId) &&
+            !['removed', 'trashed'].includes(sourceVersion.originState));
+        if (!validOnSource) throw new CommandError('not_found', '图片不在此版本中');
+        if (sourceVersion.project.savedFromId === imageId) imageId = sourceVersion.project.id;
+      } else {
+        const fromCurrent =
+          sourceVersion.id === current.versionId && current.versionImageId
+            ? current.versionImageId
+            : '';
+        const liveFromCurrent =
+          fromCurrent &&
+          (sourceVersion.images.some((i) => i.projectId === fromCurrent && !i.deleted) ||
+            ((!sourceVersion.parentId || sourceVersion.isBranchBase) &&
+              sourceVersion.project.id === fromCurrent &&
+              !['removed', 'trashed'].includes(sourceVersion.originState)));
+        imageId =
+          (liveFromCurrent && fromCurrent) ||
+          sourceVersion.images.find((i) => !i.deleted)?.projectId ||
+          ((!sourceVersion.parentId || sourceVersion.isBranchBase) &&
+          !sourceVersion.isStart &&
+          !['removed', 'trashed'].includes(sourceVersion.originState)
+            ? sourceVersion.project.id
+            : null);
+      }
+      const storedImage = imageId ? services.database.loadProject(imageId) : null;
+      const image = storedImage || sourceVersion.project;
+      const snapshot = imageId
+        ? {
+            ...sourceVersion.project,
+            blank: undefined,
+            id: image.id,
+            nsfw: image.nsfw,
+            image_path: image.image_path,
+            thumbnail_path: image.thumbnail_path,
+            metadata: {
+              ...sourceVersion.project.metadata,
+              ...(sourceVersion.operation?.kind === 'outpaint'
+                ? { width: image.metadata.width, height: image.metadata.height }
+                : {}),
+              seed:
+                sourceVersion.operation?.kind === 'director'
+                  ? sourceVersion.project.metadata.seed
+                  : image.metadata.seed,
+              extra_json: image.metadata.extra_json,
+            },
+          }
+        : sourceVersion.project;
+      const created = versions.createBranch({
+        workId: current.workId,
+        parentId: sourceVersion.id,
+        imageId: imageId || null,
+        project: snapshot,
+        name: input.name || '',
+        source: caller?.source === 'agent' ? 'agent' : 'user',
+      });
+      const session = store.draft(current.id),
+        next = session.tabs.find((t) => t.id === current.id);
+      Object.assign(next, {
+        source:
+          imageId && storedImage
+            ? { type: 'library', projectId: image.id, path: image.image_path }
+            : snapshot.image_path
+              ? { type: 'file', path: snapshot.image_path }
+              : next.source,
+        project: structuredClone(snapshot),
+        originalProject: structuredClone(snapshot),
+        versionId: created.id,
+        versionImageId: imageId || '',
+        activeBranchId: created.branchId,
+        revision: (current.revision || 0) + 1,
+      });
+      await store.save(session);
+      versions.touch(created.workId, created.id);
+      emit({ tabId: next.id });
+      publish();
+      return {
+        ...full(next),
+        branch: {
+          id: created.branchId,
+          number: created.branchNumber,
+          name: created.branchName,
+          baseVersionId: created.id,
+          sourceImageId: imageId || null,
+        },
+      };
+    },
+    'branch.switch': async (input) => {
+      const current = tab(input.tabId);
+      revision(input.expectedRevision, current.revision || 0);
+      unlocked(input);
+      const currentVersion = await ensure(current);
+      const list = versions.list(currentVersion.workId);
+      const rawTarget = versions.getAny(input.branchId)?.branchId || input.branchId;
+      const branchVersions = list.filter(
+        (v) => v.branchId === input.branchId || versions.getAny(v.id)?.branchId === rawTarget,
+      );
+      if (!branchVersions.length) throw new CommandError('not_found', '分支不存在');
+      const targetBranchId = branchVersions[0].branchId;
+      const tip = branchVersions.at(-1);
+      const session = store.draft(current.id),
+        next = session.tabs.find((t) => t.id === current.id);
+      next.activeBranchId = targetBranchId;
+      await store.save(session);
+      return openVersion({ tabId: current.id, versionId: tip.id });
     },
     'prompt.set-size': async (input) => {
       const current = tab(input.tabId);
@@ -1869,7 +2061,7 @@ export function generationCommands({
       if (
         !version ||
         (!version.images.some((i) => i.projectId === input.imageId) &&
-          (version.parentId || version.project.id !== input.imageId))
+          ((version.parentId && !version.isBranchBase) || version.project.id !== input.imageId))
       )
         throw new CommandError('not_found', '图片不存在');
       const storedImage = services.database.loadProject(input.imageId);
@@ -1903,11 +2095,13 @@ export function generationCommands({
         name: current?.displayName || versions.work(version.workId).origin.name,
         number: version.number,
       };
-      next.versionId = versions.ensure(
+      const ensuredRoot = versions.ensure(
         next.workId,
         { ...snapshot, autoSaveOriginal: !storedImage && !snapshot.blank },
         next.workOrigin,
-      ).id;
+      );
+      next.versionId = ensuredRoot.id;
+      next.activeBranchId = ensuredRoot.branchId;
       versions.touch(next.workId, next.versionId);
       const session = store.draft();
       session.tabs.push(next);

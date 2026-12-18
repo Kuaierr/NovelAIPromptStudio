@@ -9,7 +9,7 @@ import { versionDiff } from '../lib/versionDiff';
 import { createVersionDifferenceCache } from '../lib/versionDifferenceCache';
 import { useVersionList, versionLists } from '../state/versions';
 import type { CommandTab } from '../shared/commands';
-import type { WorkOrigin, WorkVersion } from '../shared/generation';
+import type { ImageOperation, WorkOrigin, WorkVersion } from '../shared/generation';
 import { useSharedTrash } from '../shell/SharedTrash';
 import { useGeneration } from '../state/generation';
 import { originGone, originMenu, trashImage } from './original';
@@ -19,8 +19,21 @@ import { applyRedrawPrompt, isRedraw, promptOf } from './versionHelpers';
 import { applyRandom } from './RandomBlock';
 import { nsfwMenu } from '../kit/blur';
 import { imageFileMenu } from '../kit/imageFiles';
-import { ancestorFolderIds, createVersionTree, type VersionFilterMode } from '../lib/versionTree';
+import {
+  ancestorFolderIds,
+  createVersionTree,
+  listBranches,
+  type VersionFilterMode,
+} from '../lib/versionTree';
 import type { BlurImage } from '../kit/blur';
+
+function opMergeKey(op?: ImageOperation): string | null {
+  if (!op || !op.sourceProjectId) return null;
+  if (op.kind === 'director' && op.tool) return `director:${op.tool}:${op.sourceProjectId}`;
+  if (['upscale', 'enhance', 'variations'].includes(op.kind))
+    return `${op.kind}:${op.sourceProjectId}`;
+  return null;
+}
 
 /** 悬停在缩略图上：看大图（11-01）。path 不给时按 id 读原图 */
 export type PeekImage = {
@@ -138,6 +151,11 @@ export function useVersionState({
   const [rename, setRename] = useState<{ v: WorkVersion; anchor: string; text: string } | null>(
     null,
   );
+  const [branchCreate, setBranchCreate] = useState<{
+    version: WorkVersion;
+    imageId?: string;
+    name: string;
+  } | null>(null);
   const peekTimer = useRef(0);
   const refreshed = useRef(refresh);
   useEffect(() => {
@@ -148,6 +166,13 @@ export function useVersionState({
   useEffect(() => () => clearTimeout(peekTimer.current), []);
   const current = versions.find((v) => v.id === tab.versionId) || versions[0];
   const tree = useMemo(() => createVersionTree(versions), [versions]);
+  const activeBranchId = tab.activeBranchId || current?.branchId || versions[0]?.branchId;
+  const branches = useMemo(
+    () => listBranches(versions, tree, activeBranchId),
+    [versions, tree, activeBranchId],
+  );
+  const activeBranch = branches.find((b) => b.isHead) || branches[0];
+  const nextBranchNumber = Math.max(0, ...versions.map((x) => x.branchNumber)) + 1;
   const prevCurrentRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     const nextId = current?.id;
@@ -181,9 +206,17 @@ export function useVersionState({
     }
     return busy;
   }, [tree, state.jobs, tab.id]);
-  // 原图移入回收站或从作品里去掉以后，第一行是"起点"（1.5.1）
+  // 原图移入回收站或从作品里去掉以后，第一行是"起点"（1.5.1）；分支首个固定底图是"分支底图"
   const name = (v: WorkVersion) =>
-    v.isStart || originGone(v) ? '起点' : v.parentId ? `第 ${v.number} 版` : '原图';
+    v.isStart || originGone(v)
+      ? v.isBranchBase
+        ? '分支起点'
+        : '起点'
+      : v.isBranchBase
+        ? '分支底图'
+        : v.parentId
+          ? `第 ${v.number} 版`
+          : '原图';
   // 局部重绘那一版和上一版比的是这次重绘用的提示词（promptOf）
   const differences = useMemo(() => differencesFor(loaded.tab, versions), [loaded.tab, versions]);
   const leaving = useRef(new WeakMap<WorkVersion, ReturnType<typeof versionDiff>>());
@@ -203,6 +236,82 @@ export function useVersionState({
       notify({ text: (e as Error).message, tone: 'error' });
     }
   };
+  const expandBranchPath = (targetVersionId?: string) => {
+    const needed = ancestorFolderIds(versions, tree, targetVersionId);
+    if (!needed.length) return;
+    setCollapsedFolders((prev) => {
+      if (!needed.some((id) => prev.has(id))) return prev;
+      const next = new Set(prev);
+      for (const id of needed) next.delete(id);
+      writeIdSet(FOLDER_FOLD_KEY, next);
+      return next;
+    });
+  };
+  const switchBranch = async (branchId: string) => {
+    const target = branches.find((b) => b.branchId === branchId);
+    try {
+      await before?.();
+      await invokeUI('branch.switch', { tabId: tab.id, branchId });
+      if (target) expandBranchPath(target.versions[0]?.id);
+      if (target && target.branchId !== activeBranch?.branchId) {
+        notify({ text: `已切换到分支「${target.branchName}」`, tone: 'success' });
+      }
+    } catch (e) {
+      notify({ text: (e as Error).message, tone: 'error' });
+    }
+  };
+  const resolveImageForBranch = (v: WorkVersion, explicitImageId?: string) => {
+    if (explicitImageId) return explicitImageId;
+    if (v.id === current?.id && tab.versionImageId) {
+      const live =
+        v.images.some((i) => i.projectId === tab.versionImageId && !i.deleted) ||
+        ((!v.parentId || v.isBranchBase) && v.project.id === tab.versionImageId && !originGone(v));
+      if (live) return tab.versionImageId;
+    }
+    return (
+      v.images.find((i) => !i.deleted)?.projectId ||
+      ((!v.parentId || v.isBranchBase) && !v.isStart && !originGone(v) ? v.project.id : undefined)
+    );
+  };
+  const openCreateBranch = (v: WorkVersion, imageId?: string) => {
+    setBranchCreate({
+      version: v,
+      imageId: resolveImageForBranch(v, imageId),
+      name: '',
+    });
+  };
+  const submitCreateBranch = async () => {
+    if (!branchCreate) return;
+    const { version, imageId, name: branchName } = branchCreate;
+    setBranchCreate(null);
+    try {
+      await before?.();
+      const result = await invokeUI('branch.create', {
+        tabId: tab.id,
+        versionId: version.id,
+        ...(imageId ? { imageId } : {}),
+        ...(branchName.trim() ? { name: branchName.trim() } : {}),
+      });
+      setRefresh((n) => n + 1);
+      notify({
+        text: `已创建并切换到分支「${result.branch.name}」`,
+        tone: 'success',
+      });
+    } catch (e) {
+      notify({ text: (e as Error).message, tone: 'error' });
+    }
+  };
+  useEffect(() => {
+    const onCreateEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ tabId?: string; versionId?: string; imageId?: string }>)
+        .detail;
+      if (!detail || detail.tabId !== tab.id) return;
+      const target = (detail.versionId ? tree.byId.get(detail.versionId) : null) || current;
+      if (target) openCreateBranch(target, detail.imageId);
+    };
+    window.addEventListener('nps:create-branch', onCreateEvent);
+    return () => window.removeEventListener('nps:create-branch', onCreateEvent);
+  }, [tab.id, tree, current, tab.versionImageId]);
   const hover = (key: string, v: WorkVersion, title: string) => {
     clearTimeout(peekTimer.current);
     const against = byId(v.parentId) ? name(byId(v.parentId)!) : name(v);
@@ -315,16 +424,35 @@ export function useVersionState({
         ['generating', 'queued'].includes(j.state) &&
         (j.versionId === v.id || j.parentId === v.id),
     );
-  // row：版本行上的菜单多一项"删除这一版"（原图和起点没有）；分叉行和分支名只有"删除分支"（主线没有）
+  // row：版本行上的菜单多一项"从此版本新建分支"和"删除这一版"（原图、起点和分支底图不可单删）；分叉行和分支名提供切换与删除分支
   const renameMenu = (
     v: WorkVersion,
     anchor: string,
     fork?: boolean,
     row?: boolean,
   ): MenuEntry[] => [
-    ...(fork ? [{ label: '切换到此分支', onSelect: () => void go(v) }, 'sep' as const] : []),
+    ...(fork || v.branchId !== activeBranch?.branchId
+      ? [
+          {
+            label: '切换到此分支',
+            icon: 'git-branch-line',
+            onSelect: () => void switchBranch(v.branchId),
+          },
+          'sep' as const,
+        ]
+      : []),
+    ...(row
+      ? [
+          {
+            label: '从此版本新建分支…',
+            icon: 'git-branch-line',
+            onSelect: () => openCreateBranch(v),
+          },
+          'sep' as const,
+        ]
+      : []),
     // 挑图（1.8.6，2.47）：一版有 2 张以上时
-    ...(row && v.parentId && v.images.filter((i) => !i.deleted).length > 1
+    ...(row && v.parentId && !v.isBranchBase && v.images.filter((i) => !i.deleted).length > 1
       ? [
           {
             label: '挑图…',
@@ -345,7 +473,7 @@ export function useVersionState({
         ]
       : []),
     { label: '重命名分支…', onSelect: () => setRename({ v, anchor, text: v.branchName }) },
-    ...(row && v.parentId
+    ...(row && v.parentId && !v.isBranchBase
       ? [
           'sep' as const,
           // 后面还有版本时：只删这一版，后面的接到上一版下面
@@ -372,7 +500,7 @@ export function useVersionState({
       : []),
     ...(v.branchNumber
       ? [
-          ...(row && v.parentId ? [] : ['sep' as const]),
+          ...(row && v.parentId && !v.isBranchBase ? [] : ['sep' as const]),
           {
             label: '删除分支',
             danger: true,
@@ -432,6 +560,11 @@ export function useVersionState({
         ]
       : []),
     {
+      label: '从这张图创建分支…',
+      icon: 'git-branch-line',
+      onSelect: () => openCreateBranch(v, imageId),
+    },
+    {
       label: '作为新作品打开',
       onSelect: () =>
         void invokeUI('work.open-from-image', { tabId: tab.id, versionId: v.id, imageId }).then(
@@ -470,10 +603,29 @@ export function useVersionState({
   const jobs = state.jobs.filter((j) => j.tabId === tab.id);
   const live = jobs.filter((j) => ['queued', 'generating'].includes(j.state));
   const active = (live.length ? live : jobs.at(-1)?.state === 'failed' ? [jobs.at(-1)!] : []).map(
-    (j) => ({
-      job: j,
-      appending: versionDiff(byId(j.parentId)?.project || j.project, j.project).empty,
-    }),
+    (j) => {
+      const targetBranchId = j.branchId || activeBranch?.branchId;
+      const key = opMergeKey(j.operationDetails);
+      const mergeMatch = key
+        ? versions.find((v) => v.branchId === targetBranchId && opMergeKey(v.operation) === key)
+        : undefined;
+      const parentVer = byId(j.parentId);
+      const samePrompt =
+        !j.operation &&
+        !!parentVer &&
+        !parentVer.isStart &&
+        !parentVer.isBranchBase &&
+        parentVer.branchId === targetBranchId &&
+        versionDiff(parentVer.project, j.project).empty;
+      const targetVersionId =
+        j.versionId || mergeMatch?.id || (samePrompt ? j.parentId : undefined);
+      return {
+        job: j,
+        appending: !!mergeMatch || samePrompt,
+        targetVersionId,
+        targetBranchId,
+      };
+    },
   );
   const job = active[0]?.job;
   const appending = active[0]?.appending;
@@ -494,6 +646,15 @@ export function useVersionState({
   return {
     ratio,
     go,
+    switchBranch,
+    branches,
+    activeBranch,
+    activeBranchId,
+    nextBranchNumber,
+    branchCreate,
+    setBranchCreate,
+    openCreateBranch,
+    submitCreateBranch,
     ctx,
     thumbMenu,
     job,

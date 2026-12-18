@@ -74,6 +74,7 @@ export interface GenerationEstimate {
 }
 export interface VersionImage {
   variant?: 'masked' | 'generated' | 'blend';
+  operation?: ImageOperation;
   random?: import('../lib/randomPrompt').RandomRecord | null;
   id: string;
   projectId: string;
@@ -152,6 +153,9 @@ export interface ImageOperation {
 export interface WorkVersion {
   operation?: ImageOperation;
   isStart?: boolean;
+  /** 非主线分支固定的首个底图版本 */
+  isBranchBase?: boolean;
+  branchBase?: { sourceVersionId: string; sourceImageId: string | null };
   /**
    * 只在根版本上（1.5.1，doc/design.md 2.23"不满意原图"）：原图在图片库里 / 从文件打开的 /
    * 原图移入了回收站 / 已从作品里去掉。后两种时这一行是"起点"，提示词和参数照旧
@@ -202,6 +206,7 @@ export interface GenerationJob {
   tabId: string;
   workId: string;
   parentId: string;
+  branchId?: string;
   versionId?: string;
   source: 'user' | 'agent';
   name: string;

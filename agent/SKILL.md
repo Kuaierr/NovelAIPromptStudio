@@ -103,6 +103,8 @@ nai-studio generate.status --json '{"id":"JOB"}'
 nai-studio version.list --tab-id TAB
 nai-studio version.open --json '{"tabId":"TAB","versionId":"VERSION","expectedRevision":0}'
 nai-studio prompt.set-size --json '{"tabId":"TAB","width":832,"height":1216,"expectedRevision":0}'
+nai-studio branch.create --json '{"tabId":"TAB","versionId":"VERSION","imageId":"IMAGE","name":"表情精修"}'
+nai-studio branch.switch --json '{"tabId":"TAB","branchId":"BRANCH"}'
 nai-studio branch.rename --json '{"branchId":"BRANCH","name":"雨景"}'
 nai-studio work.open-from-image --json '{"tabId":"TAB","versionId":"VERSION","imageId":"IMAGE"}'
 nai-studio work.open --json '{"workId":"WORK"}'

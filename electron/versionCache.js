@@ -15,6 +15,8 @@ export function createVersionCache(connection, externalRevision = () => 0) {
       `SELECT v.work_id FROM version_images i JOIN work_versions v ON v.id=i.version_id WHERE i.id=${r}.image_id`,
     version_image_variants: (r) =>
       `SELECT v.work_id FROM version_images i JOIN work_versions v ON v.id=i.version_id WHERE i.id=${r}.image_id`,
+    version_image_operations: (r) =>
+      `SELECT v.work_id FROM version_images i JOIN work_versions v ON v.id=i.version_id WHERE i.id=${r}.image_id`,
     projects: (
       r,
     ) => `SELECT v.work_id FROM version_images i JOIN work_versions v ON v.id=i.version_id WHERE i.project_id=${r}.id

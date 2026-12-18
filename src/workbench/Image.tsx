@@ -370,6 +370,16 @@ export function WorkbenchImage({ tab, dir = 0, ...p }: ImageProps) {
           ...nsfwMenu([stageId], stageNsfw, (text) => notify({ text, tone: 'error' })),
           'sep',
           {
+            label: '从这张图创建分支…',
+            icon: 'git-branch-line',
+            onSelect: () =>
+              window.dispatchEvent(
+                new CustomEvent('nps:create-branch', {
+                  detail: { tabId: tab.id, versionId: version.id, imageId: stageId },
+                }),
+              ),
+          },
+          {
             label: '作为新作品打开',
             onSelect: () =>
               void invokeUI('work.open-from-image', {

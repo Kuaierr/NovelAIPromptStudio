@@ -92,6 +92,8 @@ export interface CommandTab {
   workId?: string;
   versionId?: string;
   versionImageId?: string;
+  /** 当前标签页所在的工作分支（类 Git HEAD）；仅通过手动建分支或双击/切换分支改变 */
+  activeBranchId?: string;
   workOrigin?: WorkOrigin;
   /** 作品已经存进图片库（生成过，或点过"存入图片库""存为新作品"；1.5.6） */
   workSaved?: boolean;
@@ -691,6 +693,22 @@ export interface CommandDefinitions {
   };
   'prompt.set-size': { input: TabInput & { width: number; height: number }; output: TabDocument };
   'branch.rename': { input: { branchId: string; name: string }; output: { name: string } };
+  'branch.create': {
+    input: TabInput & { versionId?: string; imageId?: string; name?: string };
+    output: TabDocument & {
+      branch: {
+        id: string;
+        number: number;
+        name: string;
+        baseVersionId: string;
+        sourceImageId: string | null;
+      };
+    };
+  };
+  'branch.switch': {
+    input: TabInput & { branchId: string };
+    output: TabDocument;
+  };
   'work.open-from-image': {
     /** 只给 imageId 时（图片库里）自己找这张图所在的作品和版本（1.5.5） */
     input: Partial<TabInput> & { versionId?: string; imageId: string };

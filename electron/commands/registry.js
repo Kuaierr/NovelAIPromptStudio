@@ -494,6 +494,18 @@ export const commandRegistry = {
     mutation: true,
     example: { branchId: 'branch-id', name: '雨景' },
   },
+  'branch.create': {
+    fields: { ...tab, versionId: 'string', imageId: 'string', name: 'text' },
+    required: ['tabId'],
+    mutation: true,
+    example: { tabId: 'tab-id', versionId: 'version-id', imageId: 'image-id', name: '表情精修' },
+  },
+  'branch.switch': {
+    fields: { ...tab, branchId: 'string' },
+    required: ['tabId', 'branchId'],
+    mutation: true,
+    example: { tabId: 'tab-id', branchId: 'branch-id' },
+  },
   'work.open-from-image': {
     fields: { ...tab, versionId: 'string', imageId: 'string' },
     required: ['imageId'],
