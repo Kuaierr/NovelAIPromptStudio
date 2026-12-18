@@ -42,29 +42,41 @@ export function ScrollLayer() {
     let active: HTMLElement | null = null,
       idle = 0,
       over = false,
-      drag: { y: number; top: number; k: number } | null = null;
-    // 显示期间盯着整页的增删和类名：跟着的区域一开始淡出或被拿掉，滚动条立刻跟着淡出（用 --dur-1，和浮层的退出一样快）。
-    // 只在显示时盯，藏起来就停
+      drag: { y: number; top: number; k: number } | null = null,
+      raf = 0,
+      watchingAncestors = false;
+    // 只盯活动滚动容器及其祖先链上的 .leaving / 卸载，避免在整棵 document.body 上挂 subtree 观察器
     const watcher = new MutationObserver(() => {
       if (gone(active)) hideNow();
     });
+    const observeAncestors = (el: HTMLElement | null) => {
+      watcher.disconnect();
+      watchingAncestors = false;
+      if (!el || !el.isConnected) return;
+      watchingAncestors = true;
+      for (
+        let node: HTMLElement | null = el;
+        node && node !== document.documentElement;
+        node = node.parentElement
+      ) {
+        watcher.observe(node, { attributes: true, attributeFilter: ['class'] });
+        if (node.parentElement) watcher.observe(node.parentElement, { childList: true });
+      }
+    };
     const show = () => {
       sb.classList.remove('quick');
-      if (!sb.classList.contains('show'))
-        watcher.observe(document.body, {
-          subtree: true,
-          childList: true,
-          attributes: true,
-          attributeFilter: ['class'],
-        });
+      if (!sb.classList.contains('show') || !watchingAncestors) observeAncestors(active);
       sb.classList.add('show');
     };
     const hide = () => {
       sb.classList.remove('show');
       watcher.disconnect();
+      watchingAncestors = false;
     };
     const hideNow = () => {
       clearTimeout(idle);
+      cancelAnimationFrame(raf);
+      raf = 0;
       sb.classList.add('quick');
       hide();
     };
@@ -76,11 +88,12 @@ export function ScrollLayer() {
       }
       const top = edge(el, 'sbTop'),
         bottom = edge(el, 'sbBottom');
+      const inset = ms('--sb-inset');
       const g = thumbGeometry(
         el.clientHeight,
         el.scrollHeight,
         el.scrollTop,
-        ms('--sb-inset'),
+        inset,
         ms('--sb-min'),
         top,
         bottom,
@@ -93,39 +106,17 @@ export function ScrollLayer() {
       // 平时在内容之上、浮层之下；滚的是对话框或浮层里面的内容时，放到它们上面
       sb.parentElement?.classList.toggle('over', !!el.closest('.backdrop, .float'));
       sb.style.height = `${g.size}px`;
-      sb.style.transform = `translate(${r.left + el.clientWidth - ms('--sb-inset') - ms('--sb-w')}px, ${r.top + g.offset}px)`;
+      sb.style.transform = `translate(${r.left + el.clientWidth - inset - ms('--sb-w')}px, ${r.top + g.offset}px)`;
       return g;
     };
-    // 正在显示的那块区域变大变小、或里面换了内容（例如更新日志切到短的一版、对话框跟着变矮）时重新量，
-    // 不让滚动条停在旧的位置和长度上
-    const refit = () => {
-      if (sb.classList.contains('show')) place();
+    const schedulePlace = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (sb.classList.contains('show')) place();
+      });
     };
-    const sizes = new ResizeObserver(refit);
-    const kids = new MutationObserver(() => {
-      if (watched) watchKids(watched);
-      refit();
-    });
-    let watched: HTMLElement | null = null;
-    const watchKids = (el: HTMLElement) => {
-      sizes.disconnect();
-      sizes.observe(el);
-      for (const c of el.children) sizes.observe(c);
-    };
-    const watch = (el: HTMLElement) => {
-      if (watched === el) return;
-      watched = el;
-      kids.disconnect();
-      kids.observe(el, { childList: true });
-      watchKids(el);
-    };
-    const wake = (el: HTMLElement) => {
-      // 正在淡出的浮层里滚动、指针划过：不再把滚动条叫出来
-      if (gone(el)) return;
-      active = el;
-      watch(el);
-      if (!place()) return;
-      show();
+    const resetIdle = () => {
       clearTimeout(idle);
       idle = window.setTimeout(function idleHide() {
         // 跟着的区域已经没了（例如悬停浮层关掉了）：指针停在滚动条上也要藏起来
@@ -137,9 +128,57 @@ export function ScrollLayer() {
         hide();
       }, ms('--sb-idle'));
     };
+    // 正在显示的那块区域变大变小、或里面换了内容（例如更新日志切到短的一版、对话框跟着变矮）时在下一帧合并重算，
+    // 不让滚动条停在旧的位置和长度上，也不在布局变动瞬间同步反复回流
+    const sizes = new ResizeObserver(schedulePlace);
+    const kids = new MutationObserver(() => {
+      if (watched && watched.children.length <= 4) watchKids(watched);
+      schedulePlace();
+    });
+    let watched: HTMLElement | null = null;
+    const watchKids = (el: HTMLElement) => {
+      sizes.disconnect();
+      sizes.observe(el);
+      // 仅对少量包装子容器挂载 ResizeObserver，避免版本栏等 200+ 平铺列表逐行挂载观察器
+      if (el.children.length <= 4) {
+        for (const c of el.children) sizes.observe(c);
+      }
+    };
+    const watch = (el: HTMLElement) => {
+      if (watched === el) return;
+      watched = el;
+      kids.disconnect();
+      kids.observe(el, { childList: true });
+      watchKids(el);
+    };
+    const wake = (el: HTMLElement, fromScroll = false) => {
+      // 正在淡出的浮层里滚动、指针划过：不再把滚动条叫出来
+      if (gone(el)) return;
+      const sameShown = active === el && sb.classList.contains('show');
+      if (sameShown && !fromScroll) {
+        // 同一容器上划鼠标：无需每像素量布局，只续期隐藏计时器
+        resetIdle();
+        return;
+      }
+      if (active !== el) {
+        active = el;
+        watch(el);
+        if (sb.classList.contains('show')) observeAncestors(el);
+      } else {
+        watch(el);
+      }
+      if (fromScroll && sameShown) {
+        schedulePlace();
+        resetIdle();
+        return;
+      }
+      if (!place()) return;
+      show();
+      resetIdle();
+    };
     const onScroll = (e: Event) => {
       const t = e.target;
-      if (t instanceof HTMLElement && t.matches(SCROLLER)) wake(t);
+      if (t instanceof HTMLElement && t.matches(SCROLLER)) wake(t, true);
     };
     const onMove = (e: PointerEvent) => {
       if (drag) {
@@ -153,7 +192,12 @@ export function ScrollLayer() {
       }
       const el =
         e.target instanceof Element ? (e.target.closest(SCROLLER) as HTMLElement | null) : null;
-      if (el && el.scrollHeight > el.clientHeight + 1) wake(el);
+      if (!el) return;
+      if (el === active && sb.classList.contains('show')) {
+        resetIdle();
+        return;
+      }
+      if (el.scrollHeight > el.clientHeight + 1) wake(el, false);
     };
     const onDown = (e: PointerEvent) => {
       if (e.target !== sb || e.button !== 0 || !active) return;
@@ -170,7 +214,10 @@ export function ScrollLayer() {
       drag = null;
       sb.classList.remove('drag');
       document.documentElement.classList.remove('is-dragging');
-      if (active) wake(active);
+      if (active) wake(active, false);
+    };
+    const onResize = () => {
+      if (active && sb.classList.contains('show')) schedulePlace();
     };
     const enter = () => (over = true);
     const leave = () => (over = false);
@@ -178,10 +225,12 @@ export function ScrollLayer() {
     addEventListener('pointermove', onMove, true);
     addEventListener('pointerdown', onDown, true);
     addEventListener('pointerup', onUp, true);
-    addEventListener('resize', () => active && place());
+    addEventListener('resize', onResize);
     sb.addEventListener('pointerenter', enter);
     sb.addEventListener('pointerleave', leave);
     return () => {
+      clearTimeout(idle);
+      cancelAnimationFrame(raf);
       watcher.disconnect();
       sizes.disconnect();
       kids.disconnect();
@@ -189,6 +238,9 @@ export function ScrollLayer() {
       removeEventListener('pointermove', onMove, true);
       removeEventListener('pointerdown', onDown, true);
       removeEventListener('pointerup', onUp, true);
+      removeEventListener('resize', onResize);
+      sb.removeEventListener('pointerenter', enter);
+      sb.removeEventListener('pointerleave', leave);
     };
   }, []);
   return (

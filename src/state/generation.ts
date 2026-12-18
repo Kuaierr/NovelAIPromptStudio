@@ -1,4 +1,4 @@
-import { useEffect, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
 import type { GenerationStatus } from '../shared/generation';
 import { invokeUI } from '../lib/commands';
 let state: GenerationStatus = {
@@ -26,7 +26,13 @@ function publish(value: GenerationStatus) {
   state = value;
   for (const fn of listeners) fn();
 }
-export function useGeneration() {
+function subscribe(fn: () => void) {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+function useConnectGeneration() {
   useEffect(() => {
     if (connected || !window.studio) return;
     connected = true;
@@ -54,13 +60,32 @@ export function useGeneration() {
       })
       .catch(() => {});
   }, []);
-  return useSyncExternalStore(
-    (fn) => {
-      listeners.add(fn);
-      return () => {
-        listeners.delete(fn);
-      };
-    },
-    () => state,
-  );
+}
+export function getGenerationState(): GenerationStatus {
+  return state;
+}
+export function useGeneration() {
+  useConnectGeneration();
+  return useSyncExternalStore(subscribe, () => state);
+}
+export function useGenerationSelector<T>(
+  selector: (status: GenerationStatus) => T,
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): T {
+  useConnectGeneration();
+  const cache = useRef<{ has: boolean; state: GenerationStatus; value: T }>({
+    has: false,
+    state,
+    value: undefined as T,
+  });
+  return useSyncExternalStore(subscribe, () => {
+    if (cache.current.has && cache.current.state === state) return cache.current.value;
+    const next = selector(state);
+    if (cache.current.has && isEqual(cache.current.value, next)) {
+      cache.current.state = state;
+      return cache.current.value;
+    }
+    cache.current = { has: true, state, value: next };
+    return next;
+  });
 }

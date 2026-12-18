@@ -4,12 +4,14 @@ import { useEffect, useState } from 'react';
 import { Dialog } from '../kit/dialog';
 import { CheckRow } from '../kit/controls';
 import { useNotifications } from '../kit/toast';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { invokeUI } from '../lib/commands';
 
 export function CloseAsk() {
   const notify = useNotifications();
-  const { jobs } = useGeneration();
+  const busy = useGenerationSelector(
+    (s) => s.jobs.filter((j) => j.state === 'generating' || j.state === 'queued').length,
+  );
   const [open, setOpen] = useState(false);
   const [remember, setRemember] = useState(false);
   useEffect(
@@ -21,7 +23,6 @@ export function CloseAsk() {
       }),
     [],
   );
-  const busy = jobs.filter((j) => j.state === 'generating' || j.state === 'queued').length;
   const choose = (action: 'tray' | 'quit') => {
     setOpen(false);
     invokeUI('window.close-choice', { action, remember }).catch((e) =>

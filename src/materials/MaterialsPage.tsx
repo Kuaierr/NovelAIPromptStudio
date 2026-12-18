@@ -107,7 +107,7 @@ export function MaterialsPage({
     return () => io.disconnect();
   }, []);
   useEffect(() => {
-    if (!target) return;
+    if (!target?.n) return;
     const k = (['block', 'character', 'set', 'pool', 'vibe', 'trash'] as View[]).includes(
       target.kind as View,
     )

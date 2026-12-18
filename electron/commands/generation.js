@@ -109,24 +109,34 @@ export function generationCommands({
       spentToday: official.anlas,
     };
   };
-  const status = (id, limit = 20) => ({
-    jobs: (id ? [queue.status(id)] : queue.status(undefined, limit)).map((job) => ({
-      ...job,
-      project: job.project
-        ? { ...job.project, nsfw: services.database.nsfw.state(job.project) }
-        : job.project,
-    })),
-    paused: queue.paused,
-    agentControl: queue.agentControl,
-    spentToday: settings().spentToday,
-    today: usage.summary('today', settings().connection, new Date(), settings().relay.baseUrl),
-    settings: settings(),
-    subscription,
-    balance: balance(),
-    accountError,
-  });
+  const status = (id, limit = 20) => {
+    const s = settings();
+    return {
+      jobs: (id ? [queue.status(id)] : queue.status(undefined, limit)).map((job) => ({
+        ...job,
+        project: job.project
+          ? { ...job.project, nsfw: services.database.nsfw.state(job.project) }
+          : job.project,
+      })),
+      paused: queue.paused,
+      agentControl: queue.agentControl,
+      spentToday: s.spentToday,
+      today: usage.summary('today', s.connection, new Date(), s.relay.baseUrl),
+      settings: s,
+      subscription,
+      balance: balance(),
+      accountError,
+    };
+  };
+  let publishScheduled = false;
   const publish = () => {
+    publishScheduled = false;
     if (!shuttingDown) services.emit?.({ type: 'generation', data: status() });
+  };
+  const schedulePublish = () => {
+    if (publishScheduled || shuttingDown) return;
+    publishScheduled = true;
+    queueMicrotask(publish);
   };
   const priceFor = (request, count = 1, pending = 0) => {
     if (!Number.isSafeInteger(count) || count < 1) throw new Error('张数必须是正整数');
@@ -242,10 +252,12 @@ export function generationCommands({
   function resolveActiveBranchId(current, workId, fallback) {
     const list = versions.list(workId);
     if (current.activeBranchId) {
-      const raw = versions.getAny(current.activeBranchId)?.branchId || current.activeBranchId;
-      const matched = list.find(
-        (v) => v.branchId === current.activeBranchId || versions.getAny(v.id)?.branchId === raw,
-      );
+      const direct = list.find((v) => v.branchId === current.activeBranchId);
+      if (direct) return direct.branchId;
+      const rawMap = versions.rawBranches(workId);
+      const raw =
+        rawMap.get(current.activeBranchId) || versions.rawBranchOf(current.activeBranchId);
+      const matched = list.find((v) => rawMap.get(v.id) === raw);
       if (matched) return matched.branchId;
     }
     const sample =
@@ -578,7 +590,7 @@ export function generationCommands({
           versions.discardEmpty(job.workId);
       }
       // Deferred so queue construction is complete before status reads it.
-      queueMicrotask(publish);
+      schedulePublish();
     },
     accept: async (job, png, seed, variant, imageIndex = 0) => {
       if (job.operation === 'inpaint') {
@@ -749,7 +761,7 @@ export function generationCommands({
     document: createPromptDocument(current.project, {}, pools()),
     revision: current.revision || 0,
   });
-  async function openVersion(input) {
+  async function openVersion(input, { activeBranchId } = {}) {
     const current = tab(input.tabId);
     revision(input.expectedRevision, current.revision || 0);
     unlocked(input);
@@ -763,11 +775,12 @@ export function generationCommands({
         ? null
         : version.images.find((i) => i.projectId === input.imageId && !i.deleted) ||
           version.images.find((i) => !i.deleted);
-    const p = image
+    const loadedProject = image
       ? services.database.loadProject(image.projectId)
       : version.isBranchBase && version.project.id
-        ? services.database.loadProject(version.project.id) || version.project
-        : version.project;
+        ? services.database.loadProject(version.project.id)
+        : null;
+    const p = loadedProject || version.project;
     const snapshot = {
       ...version.project,
       blank: image ? undefined : version.project.blank,
@@ -785,11 +798,13 @@ export function generationCommands({
         extra_json: p.metadata.extra_json,
       },
     };
-    const nextActiveBranchId = resolveActiveBranchId(current, version.workId, version);
+    const nextActiveBranchId =
+      activeBranchId || resolveActiveBranchId(current, version.workId, version);
     const session = store.draft(current.id),
       next = session.tabs.find((t) => t.id === current.id);
+    const inLibrary = Boolean(loadedProject) || Boolean(services.database.loadProject(p.id));
     Object.assign(next, {
-      source: services.database.loadProject(p.id)
+      source: inLibrary
         ? { type: 'library', projectId: p.id, path: p.image_path }
         : { type: 'file', path: p.image_path },
       project: snapshot,
@@ -847,20 +862,24 @@ export function generationCommands({
     for (const current of session.tabs) {
       const deleted = current.versionId && versions.getAny(current.versionId);
       if (!deleted || versions.get(deleted.id)) continue;
-      let parent = versions.getAny(deleted.parentId);
-      while (parent && !versions.get(parent.id)) parent = versions.getAny(parent.parentId);
-      if (!parent) continue;
+      const list = versions.list(deleted.workId);
+      const liveIds = new Set(list.map((v) => v.id));
+      const lineage = versions.rawLineage(deleted.workId);
+      let parentId = deleted.parentId;
+      while (parentId && !liveIds.has(parentId)) parentId = lineage.get(parentId)?.parentId;
+      if (!parentId) continue;
       const viewing = versionDiff(deleted.project, current.project).empty;
-      const next = versions.list(deleted.workId).find((v) => {
-        if (versions.getAny(v.id).branchId !== deleted.branchId) return false;
-        let ancestor = versions.getAny(v.id).parentId;
-        while (ancestor && ancestor !== deleted.id) ancestor = versions.getAny(ancestor)?.parentId;
+      const next = list.find((v) => {
+        const entry = lineage.get(v.id);
+        if (entry?.branchId !== deleted.branchId) return false;
+        let ancestor = entry.parentId;
+        while (ancestor && ancestor !== deleted.id) ancestor = lineage.get(ancestor)?.parentId;
         return ancestor === deleted.id;
       });
       retreatTabs(
         { tabs: [current] },
         new Set([deleted.id]),
-        viewing && next ? next : versions.get(parent.id),
+        viewing && next ? next : versions.get(parentId),
       );
       if (viewing) current.project = structuredClone(current.originalProject);
     }
@@ -1912,7 +1931,7 @@ export function generationCommands({
       await store.save(session);
       return openVersion({ tabId: next.id, versionId: target.id, imageId: input.imageId });
     },
-    'version.open': openVersion,
+    'version.open': (input) => openVersion(input),
     'branch.rename': (input) => {
       const name = versions.rename(input.branchId, input.name);
       emit();
@@ -2025,18 +2044,18 @@ export function generationCommands({
       unlocked(input);
       const currentVersion = await ensure(current);
       const list = versions.list(currentVersion.workId);
-      const rawTarget = versions.getAny(input.branchId)?.branchId || input.branchId;
+      const rawMap = versions.rawBranches(currentVersion.workId);
+      const rawTarget = rawMap.get(input.branchId) || versions.rawBranchOf(input.branchId);
       const branchVersions = list.filter(
-        (v) => v.branchId === input.branchId || versions.getAny(v.id)?.branchId === rawTarget,
+        (v) => v.branchId === input.branchId || rawMap.get(v.id) === rawTarget,
       );
       if (!branchVersions.length) throw new CommandError('not_found', '分支不存在');
       const targetBranchId = branchVersions[0].branchId;
       const tip = branchVersions.at(-1);
-      const session = store.draft(current.id),
-        next = session.tabs.find((t) => t.id === current.id);
-      next.activeBranchId = targetBranchId;
-      await store.save(session);
-      return openVersion({ tabId: current.id, versionId: tip.id });
+      return openVersion(
+        { tabId: current.id, versionId: tip.id },
+        { activeBranchId: targetBranchId },
+      );
     },
     'prompt.set-size': async (input) => {
       const current = tab(input.tabId);

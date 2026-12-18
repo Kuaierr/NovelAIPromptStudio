@@ -16,6 +16,89 @@ type Entry = {
   waiters: { resolve: (data: VersionList) => void; reject: (error: unknown) => void }[];
 };
 
+function sameImages(
+  a: VersionList['versions'][number]['images'],
+  b: VersionList['versions'][number]['images'],
+) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i],
+      y = b[i];
+    if (
+      x.id !== y.id ||
+      x.projectId !== y.projectId ||
+      x.seed !== y.seed ||
+      x.deleted !== y.deleted ||
+      x.variant !== y.variant ||
+      x.createdAt !== y.createdAt ||
+      x.imagePath !== y.imagePath ||
+      x.thumbnailPath !== y.thumbnailPath ||
+      x.width !== y.width ||
+      x.height !== y.height ||
+      x.nsfw?.value !== y.nsfw?.value ||
+      x.nsfw?.source !== y.nsfw?.source ||
+      x.nsfw?.tag !== y.nsfw?.tag ||
+      (x.operation !== y.operation &&
+        JSON.stringify(x.operation) !== JSON.stringify(y.operation)) ||
+      (x.random !== y.random && JSON.stringify(x.random) !== JSON.stringify(y.random))
+    )
+      return false;
+  }
+  return true;
+}
+function sameVersion(
+  a: VersionList['versions'][number] | undefined,
+  b: VersionList['versions'][number],
+) {
+  if (!a) return false;
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.workId !== b.workId ||
+    a.parentId !== b.parentId ||
+    a.number !== b.number ||
+    a.branchId !== b.branchId ||
+    a.branchNumber !== b.branchNumber ||
+    a.branchName !== b.branchName ||
+    a.originState !== b.originState ||
+    a.isStart !== b.isStart ||
+    a.isBranchBase !== b.isBranchBase ||
+    a.source !== b.source ||
+    a.createdAt !== b.createdAt ||
+    (a as { summary?: string }).summary !== (b as { summary?: string }).summary ||
+    a.branchBase?.sourceVersionId !== b.branchBase?.sourceVersionId ||
+    a.branchBase?.sourceImageId !== b.branchBase?.sourceImageId ||
+    !sameImages(a.images, b.images)
+  )
+    return false;
+  const ap = a.project,
+    bp = b.project;
+  if (ap === bp) return true;
+  if (!ap || !bp) return false;
+  return (
+    ap.id === bp.id &&
+    ap.name === bp.name &&
+    ap.image_path === bp.image_path &&
+    ap.thumbnail_path === bp.thumbnail_path &&
+    ap.blank === bp.blank &&
+    (ap as { autoSaveOriginal?: boolean }).autoSaveOriginal ===
+      (bp as { autoSaveOriginal?: boolean }).autoSaveOriginal &&
+    (ap as { savedFromId?: string }).savedFromId === (bp as { savedFromId?: string }).savedFromId &&
+    ap.updated_at === bp.updated_at &&
+    ap.nsfw?.value === bp.nsfw?.value &&
+    ap.nsfw?.source === bp.nsfw?.source &&
+    ap.nsfw?.tag === bp.nsfw?.tag &&
+    ap.metadata?.prompt_raw === bp.metadata?.prompt_raw &&
+    ap.metadata?.negative_prompt === bp.metadata?.negative_prompt &&
+    ap.metadata?.seed === bp.metadata?.seed &&
+    ap.metadata?.width === bp.metadata?.width &&
+    ap.metadata?.height === bp.metadata?.height &&
+    ap.metadata?.model === bp.metadata?.model &&
+    (ap.tags?.length ?? 0) === (bp.tags?.length ?? 0)
+  );
+}
+
 export function generationVersionKeys(jobs: readonly GenerationJob[]) {
   const keys = new Map<string, string>();
   for (const job of jobs)
@@ -106,7 +189,7 @@ export class VersionListStore {
       const old = new Map(e.data?.versions.map((v) => [v.id, v]));
       const versions = incoming.versions.map((v) => {
         const previous = old.get(v.id);
-        return previous && JSON.stringify(previous) === JSON.stringify(v) ? previous : v;
+        return sameVersion(previous, v) ? previous! : v;
       });
       e.data = { ...incoming, versions };
       e.dirty = false;

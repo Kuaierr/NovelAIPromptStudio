@@ -2,24 +2,96 @@ import { useEffect, useState } from 'react';
 import { invokeUI } from '../lib/commands';
 import { BlurImg, type BlurImage } from '../kit/blur';
 import { mediaUrl } from '../lib/imageStage.js';
+import { createPromptDocument, serializePromptSection } from '../lib/promptDocument';
 import type { ImageOperation } from '../shared/generation';
 import type { PeekImage } from './useVersionState';
 export const TH_H = 38,
   TH_GAP = 4,
   TH_MORE = 28;
-type ThumbData = { path: string; image: BlurImage };
+type ThumbMeta = BlurImage & { metadata?: { width?: number; height?: number } };
+type ThumbData = { path: string; image: ThumbMeta };
+type CachedMedia = { thumbPath: string; fullPath: string; image: ThumbMeta };
+const MAX_MEDIA_CACHE = 500;
+const mediaReady = new Map<string, CachedMedia>();
+const mediaPending = new Map<string, Promise<CachedMedia>>();
 export const thumbCache = new Map<string, Promise<ThumbData>>();
 // 已经查到的直接同步拿：卡片重新挂载（分支总览换档、滚进视野）时第一帧就有图，不空一下（用户 11-01 录屏里的闪）
 const thumbReady = new Map<string, ThumbData>();
-export function thumbOf(id: string) {
-  let p = thumbCache.get(id);
+function putLru<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_MEDIA_CACHE) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > limit) map.delete(map.keys().next().value!);
+}
+export function seedVersionMedia(
+  versions: readonly {
+    images: readonly {
+      projectId: string;
+      imagePath?: string;
+      thumbnailPath?: string;
+      width?: number;
+      height?: number;
+      nsfw?: import('../shared/types').NsfwState;
+    }[];
+  }[],
+) {
+  for (const v of versions) {
+    for (const img of v.images) {
+      if (!img.projectId || (!img.thumbnailPath && !img.imagePath)) continue;
+      const thumbPath = img.thumbnailPath || img.imagePath!;
+      const fullPath = img.imagePath || thumbPath;
+      const meta: ThumbMeta = {
+        id: img.projectId,
+        ...(img.nsfw ? { nsfw: img.nsfw } : {}),
+        ...(img.width || img.height
+          ? { metadata: { width: img.width || 0, height: img.height || 0 } }
+          : {}),
+      };
+      putLru(mediaReady, img.projectId, { thumbPath, fullPath, image: meta });
+      putLru(thumbReady, img.projectId, { path: thumbPath, image: meta });
+    }
+  }
+}
+function loadMedia(id: string): Promise<CachedMedia> {
+  const ready = mediaReady.get(id);
+  if (ready) return Promise.resolve(ready);
+  let p = mediaPending.get(id);
   if (!p) {
     p = invokeUI('library.get', { id }).then((r) => {
-      const d = { path: r.project.thumbnail_path || r.project.image_path, image: r.project };
-      thumbReady.set(id, d);
+      const meta: ThumbMeta = {
+        id: r.project.id,
+        nsfw: r.project.nsfw,
+        metadata: {
+          width: r.project.metadata?.width,
+          height: r.project.metadata?.height,
+        },
+      };
+      const entry: CachedMedia = {
+        thumbPath: r.project.thumbnail_path || r.project.image_path,
+        fullPath: r.project.image_path,
+        image: meta,
+      };
+      putLru(mediaReady, id, entry);
+      putLru(thumbReady, id, { path: entry.thumbPath, image: meta });
+      mediaPending.delete(id);
+      return entry;
+    });
+    mediaPending.set(id, p);
+    p.catch(() => mediaPending.delete(id));
+  }
+  return p;
+}
+export function thumbOf(id: string) {
+  const ready = thumbReady.get(id);
+  if (ready) return Promise.resolve(ready);
+  let p = thumbCache.get(id);
+  if (!p) {
+    p = loadMedia(id).then((m) => {
+      const d = { path: m.thumbPath, image: m.image };
+      putLru(thumbReady, id, d);
+      thumbCache.delete(id);
       return d;
     });
-    thumbCache.set(id, p);
+    putLru(thumbCache, id, p);
     p.catch(() => thumbCache.delete(id));
   }
   return p;
@@ -41,18 +113,10 @@ export function warmThumb(id: string) {
     .catch(() => {});
 }
 /** 悬停缩略图时的大图：要原图的路径，不是缩略图（11-01） */
-const fullCache = new Map<string, Promise<ThumbData>>();
 export function fullOf(id: string) {
-  let p = fullCache.get(id);
-  if (!p) {
-    p = invokeUI('library.get', { id }).then((r) => ({
-      path: r.project.image_path,
-      image: r.project,
-    }));
-    fullCache.set(id, p);
-    p.catch(() => fullCache.delete(id));
-  }
-  return p;
+  const ready = mediaReady.get(id);
+  if (ready?.fullPath) return Promise.resolve({ path: ready.fullPath, image: ready.image });
+  return loadMedia(id).then((m) => ({ path: m.fullPath, image: m.image }));
 }
 /** 版本栏的小图：太小，不放眼睛；模糊时在舞台上点眼睛，整个标签页一起显示（2.37） */
 export function Thumb({
@@ -141,7 +205,6 @@ export async function applyRedrawPrompt({
   before?: () => Promise<void>;
   notify: ReturnType<typeof import('../kit/toast').useNotifications>;
 }) {
-  const { createPromptDocument, serializePromptSection } = await import('../lib/promptDocument');
   try {
     await before?.();
     const old = await invokeUI('workbench.get', { tabId });
@@ -183,13 +246,26 @@ export async function applyRedrawPrompt({
 }
 /** 放大、增强那一版：图片的像素变了，草稿的生成尺寸不变（2.34），版本行写出像素的变化 */
 export function OpSize({ from, to }: { from?: string; to?: string }) {
-  const [px, setPx] = useState<[string, string] | null>(null);
+  const readSync = (a?: string, b?: string): [string, string] | null => {
+    if (!a || !b) return null;
+    const ra = mediaReady.get(a)?.image.metadata,
+      rb = mediaReady.get(b)?.image.metadata;
+    if (ra?.width && ra?.height && rb?.width && rb?.height)
+      return [`${ra.width} × ${ra.height}`, `${rb.width} × ${rb.height}`];
+    return null;
+  };
+  const [px, setPx] = useState<[string, string] | null>(() => readSync(from, to));
   useEffect(() => {
     if (!from || !to) return;
+    const sync = readSync(from, to);
+    if (sync) {
+      setPx(sync);
+      return;
+    }
     let live = true;
     const size = (id: string) =>
       thumbOf(id).then((d) => {
-        const m = (d.image as { metadata?: { width?: unknown; height?: unknown } }).metadata;
+        const m = d.image?.metadata;
         return m?.width && m?.height ? `${m.width} × ${m.height}` : '';
       });
     void Promise.all([size(from), size(to)])
@@ -272,9 +348,15 @@ export function opPlan(job: {
 
 /** 悬停缩略图时的大图卡片：原图按比例放在 --peek-img-w × --peek-img-h 里，下面写第几版第几张和 Seed */
 export function PeekPicture({ img, tab }: { img: PeekImage; tab: string }) {
-  const [data, setData] = useState(img.path ? { path: img.path, image: img.image } : null);
+  const [data, setData] = useState(() => {
+    if (img.path) return { path: img.path, image: img.image };
+    const hit = mediaReady.get(img.id);
+    return hit?.fullPath ? { path: hit.fullPath, image: hit.image } : null;
+  });
   useEffect(() => {
     if (img.path) return setData({ path: img.path, image: img.image });
+    const hit = mediaReady.get(img.id);
+    if (hit?.fullPath) return setData({ path: hit.fullPath, image: hit.image });
     let live = true;
     setData(null);
     void fullOf(img.id)

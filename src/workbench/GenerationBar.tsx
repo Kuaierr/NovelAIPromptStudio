@@ -153,6 +153,20 @@ export function GenerationBar({
   const m = tab.project?.metadata;
   // 显示的是实际发出去的尺寸：原图不是 64 的倍数时，请求会取整（src/shared/generationSize.ts）
   const { width: w, height: h } = fitGenerationSize(m?.width || 832, m?.height || 1216);
+  const priceKey = JSON.stringify([
+    w,
+    h,
+    m?.model || '',
+    tab.project?.params || null,
+    tab.project?.references || null,
+    tab.project?.prompt_structure?.characters?.length || 0,
+    state.settings.connection,
+    state.settings.relay?.slot || '',
+    state.settings.relay?.models || null,
+  ]);
+  const subKey = state.subscription
+    ? `${state.subscription.active ? 1 : 0}:${state.subscription.tier}:${state.subscription.usage?.percent ?? ''}:${state.subscription.usage?.isNegative ? 1 : 0}`
+    : '';
   useEffect(() => {
     if (versionList) {
       // 空白作品的起点没有图，尺寸菜单里不列"原图"
@@ -174,7 +188,7 @@ export function GenerationBar({
     return () => {
       live = false;
     };
-  }, [tab.project, tab.id, count, continuous, state.subscription, state.settings.hasToken]);
+  }, [priceKey, tab.id, count, continuous, subKey, state.settings.hasToken]);
   useEffect(() => {
     if (!custom) return;
     let live = true;
@@ -188,7 +202,7 @@ export function GenerationBar({
     return () => {
       live = false;
     };
-  }, [custom, tab.id, tab.project, state.subscription]);
+  }, [custom, tab.id, priceKey, subKey]);
   const job = state.jobs.find(
     (j) => j.tabId === tab.id && ['generating', 'queued'].includes(j.state),
   );

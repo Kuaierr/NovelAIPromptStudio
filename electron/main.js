@@ -59,7 +59,7 @@ import { lookupDsoTags } from './dsoDictionary.js';
 import { annotateTags } from './tagAnnotations.js';
 import { exportEmbeddedVibeFile } from './vibes.js';
 import { applyWorkbenchLibraryDetails, applyWorkbenchStructure } from './workbench.js';
-import { listSystemFonts } from './fonts.js';
+import { listSystemFonts, needsSystemFontCheck } from './fonts.js';
 import {
   createDatabaseStorage,
   describeAssetDirectory,
@@ -476,10 +476,23 @@ app.whenReady().then(async () => {
     return;
   }
   startupPhase('preferences-and-services');
-  const systemFonts = await listSystemFonts().catch((error) => {
-    console.warn('Unable to enumerate system fonts; preserving font preferences:', error.message);
-    return undefined;
-  });
+  let startupAppearance;
+  try {
+    startupAppearance = JSON.parse(
+      fs.readFileSync(path.join(dataDirectory, 'preferences.json'), 'utf8'),
+    )?.appearance;
+  } catch {
+    startupAppearance = undefined;
+  }
+  const systemFonts = needsSystemFontCheck(startupAppearance)
+    ? await listSystemFonts().catch((error) => {
+        console.warn(
+          'Unable to enumerate system fonts; preserving font preferences:',
+          error.message,
+        );
+        return undefined;
+      })
+    : undefined;
   preferences = openPreferences(dataDirectory, safeStorage, {
     defaultAssetsDirectory,
     systemFonts,
@@ -534,9 +547,24 @@ app.whenReady().then(async () => {
     const url = new URL(request.url);
     let filePath = url.searchParams.get('path');
     if (!filePath) return new Response('Missing media path', { status: 400 });
-    if (url.searchParams.get('blur') === '1')
-      filePath = await blurredMedia(filePath, path.join(assetsDirectory, 'blurred'));
-    return net.fetch(pathToFileURL(filePath).toString());
+    const blurred = url.searchParams.get('blur') === '1';
+    if (blurred) filePath = await blurredMedia(filePath, path.join(assetsDirectory, 'blurred'));
+    const response = await net.fetch(pathToFileURL(filePath).toString());
+    if (!response.ok || blurred) return response;
+    const resolved = path.resolve(filePath);
+    const thumbDir = path.resolve(assetsDirectory, 'thumbnails') + path.sep;
+    const isImmutableThumb =
+      process.platform === 'win32'
+        ? resolved.toLowerCase().startsWith(thumbDir.toLowerCase())
+        : resolved.startsWith(thumbDir);
+    if (!isImmutableThumb) return response;
+    const headers = new Headers(response.headers);
+    headers.set('Cache-Control', 'private, max-age=3600, immutable');
+    return new Response(response.body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
   });
 
   let backupManager;

@@ -4,7 +4,7 @@ import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { Icon, Logo } from '../kit/controls';
 import { fadeOut, usePresence } from '../kit/motion';
 import { BlurToggle } from '../kit/blur';
-import 'remixicon/fonts/remixicon.css';
+import 'virtual:remixicon.css';
 
 export type Page = 'workbench' | 'gallery' | 'materials' | 'settings';
 const NAV: [Page, string][] = [

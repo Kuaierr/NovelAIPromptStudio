@@ -24,7 +24,7 @@ import {
   type VibeReference,
 } from '../shared/params';
 import type { ImageProject } from '../shared/types';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { modelName, useEdit } from './parameterControls';
 
 // ---------- 参考 ----------
@@ -99,7 +99,7 @@ export function RefsPane({
   const [addOpen, setAddOpen] = useState(false);
   const [library, setLibrary] = useState<VibeLibraryItem[]>([]);
   // 中转站编不了 Vibe 的码，也不按 Anlas 计费（doc/design.md 2.33）
-  const relay = useGeneration().settings.connection === 'relay';
+  const relay = useGenerationSelector((s) => s.settings.connection === 'relay');
   const model = tab.project?.params?.model;
   const caps = MODEL_CAPS[model as ModelId];
   const pcaps = caps?.precise || null;

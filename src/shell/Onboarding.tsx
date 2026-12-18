@@ -9,9 +9,8 @@ import { useSwap } from '../kit/motion';
 import { OnboardArt } from './onboardArt';
 
 export type OnboardAction = 'recover' | 'tidy' | 'folder' | 'token' | 'fix' | 'agent' | 'help';
-/** "重新查看引导"发这个窗口事件，App 收到后打开卡片 */
-export const ONBOARDING_REPLAY = 'studio:onboarding-replay';
-export const replayOnboarding = () => dispatchEvent(new Event(ONBOARDING_REPLAY));
+import { ONBOARDING_REPLAY, replayOnboarding } from '../lib/appEvents';
+export { ONBOARDING_REPLAY, replayOnboarding };
 const PAGES: {
   id: OnboardAction;
   title: string;

@@ -4,7 +4,7 @@
 import { Icon } from '../kit/controls';
 import { hasImageName } from '../lib/imageNaming.js';
 import type { ImageProject } from '../shared/types';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { dropOptions, hoveredZone, type DragState } from './dropActions';
 
 export function DropZones({
@@ -14,7 +14,7 @@ export function DropZones({
   state: DragState;
   project: ImageProject | null | undefined;
 }) {
-  const relay = useGeneration().settings.connection === 'relay';
+  const relay = useGenerationSelector((s) => s.settings.connection === 'relay');
   const count = state.fileCount || 0;
   const hot = hoveredZone(state);
   const options = dropOptions(project, relay, count);

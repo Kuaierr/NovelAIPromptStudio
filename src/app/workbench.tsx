@@ -15,7 +15,7 @@ import {
 import type { CommandInput } from '../shared/commands';
 import type { DroppedFiles, ImportResult } from '../shared/ipc';
 import type { ImageProject, WorkbenchSource } from '../shared/types';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { dropOptions, type DropZone } from '../workbench/dropActions';
 import type { PromptImportRequest } from '../workbench/PromptImport';
 import { assessGalleryDrop } from './folderImport';
@@ -194,7 +194,7 @@ export function useWorkbenchActions({
   );
 
   // 已打开标签页时拖到右边一列：用于当前作品（doc/design.md 2.14「拖入图片」）
-  const relay = useGeneration().settings.connection === 'relay';
+  const relay = useGenerationSelector((s) => s.settings.connection === 'relay');
   const [promptImport, setPromptImport] = useState<PromptImportRequest | null>(null);
   const dropOnActiveTab = useCallback(
     async (files: DroppedFiles, zone: Exclude<DropZone, 'new'>) => {

@@ -3,13 +3,13 @@
 // 拖动换位置（只能横着拖）：按被拖的标签页自己的位置判断，过了到相邻空位的一半就换；其他的让位。中键关闭。
 // 右键：关闭、关闭其他标签页、关闭右侧标签页、在图片库中显示。最右边的"+"点击新建空白作品（2.26a；没填令牌时是打开图片），
 // 右键是菜单：新建空白作品和几种打开方式。还没有图的空白作品按尺寸比例显示一个虚线框。
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { invokeUI } from '../lib/commands';
 import { hasImageName, imageFileName } from '../lib/imageNaming.js';
 import { BlurImg } from '../kit/blur';
 import { workbenchTabHasChanges } from '../lib/workbenchSession.js';
 import { nearestTabSlot } from '../lib/tabSlots.js';
-import { useGeneration } from '../state/generation';
+import { getGenerationState, useGenerationSelector } from '../state/generation';
 import { useVersionCounts } from '../state/versions';
 import { Icon } from '../kit/controls';
 import { ContextMenu, type MenuEntry } from '../kit/menu';
@@ -52,9 +52,16 @@ const midEll = (s: string, max: number) =>
     : `${s.slice(0, Math.ceil((max - 1) * 0.6))}…${s.slice(-Math.floor((max - 1) * 0.4))}`;
 
 export function WorkbenchTabs(p: TabsProps) {
-  const generation = useGeneration();
+  const hasToken = useGenerationSelector((s) => s.settings.hasToken);
+  const busyTabKey = useGenerationSelector((s) =>
+    s.jobs
+      .filter((j) => j.state === 'generating')
+      .map((j) => j.tabId)
+      .join('|'),
+  );
+  const busyTabs = useMemo(() => new Set(busyTabKey ? busyTabKey.split('|') : []), [busyTabKey]);
   const list = useRef<HTMLDivElement>(null);
-  const counts = useVersionCounts(p.session.tabs, generation.settings.hasToken);
+  const counts = useVersionCounts(p.session.tabs, hasToken);
   const [menu, setMenu] = useState<TabMenu | null>(null);
   const [peek, setPeek] = useState('');
   const [lifted, setLifted] = useState('');
@@ -304,7 +311,7 @@ export function WorkbenchTabs(p: TabsProps) {
         ];
   const peekTab = p.session.tabs.find((t) => t.id === peek);
   const peekState = (t: WorkbenchTab) => {
-    const job = generation.jobs.find((j) => j.tabId === t.id && j.state === 'generating');
+    const job = getGenerationState().jobs.find((j) => j.tabId === t.id && j.state === 'generating');
     return job
       ? `生成中 · ${job.continuous ? `第 ${job.index} 张` : `${job.index} / ${job.count}`}`
       : workbenchTabHasChanges(t)
@@ -384,7 +391,10 @@ export function WorkbenchTabs(p: TabsProps) {
         }}
       >
         <i className="ind" />
-        <FlipScope root={list}>
+        <FlipScope
+          root={list}
+          watchKey={tabs.map(({ key, leaving }) => `${key}:${leaving ? 1 : 0}`).join('|')}
+        >
           {tabs.map(({ item, leaving }) => (
             <TabItem
               key={item.id}
@@ -392,7 +402,7 @@ export function WorkbenchTabs(p: TabsProps) {
               leaving={leaving}
               on={item.id === p.session.activeTabId}
               lifted={item.id === lifted}
-              busy={generation.jobs.some((j) => j.tabId === item.id && j.state === 'generating')}
+              busy={busyTabs.has(item.id)}
               count={counts[item.id]}
               actions={tabActions}
             />

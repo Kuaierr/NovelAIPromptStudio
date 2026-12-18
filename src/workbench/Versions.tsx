@@ -1,4 +1,13 @@
-import { Fragment, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  Fragment,
+  lazy,
+  Suspense,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
 import { Icon, Kbd, Seg, isMod, modKey } from '../kit/controls';
 import { Dialog } from '../kit/dialog';
 import { Pop, useLeave } from '../kit/layer';
@@ -14,8 +23,8 @@ import {
 import type { CommandTab } from '../shared/commands';
 import type { ImageOperation, WorkVersion } from '../shared/generation';
 import { originGone } from './original';
-import { useVersionState, type PeekImage } from './useVersionState';
-import { BranchMap } from './BranchMap';
+import { useVersionState, type PeekImage, type PeekStore } from './useVersionState';
+const BranchMap = lazy(() => import('./BranchMap').then((m) => ({ default: m.BranchMap })));
 import { openCompare, type CompareSide } from './Compare';
 import { VersionDifference, VersionSummary } from './VersionDifference';
 import {
@@ -141,6 +150,55 @@ const opTip = (o: ImageOperation) =>
               ? `以上一版的一张图为底图生成的相似图 · 强度 ${n2(o.strength ?? 0.8)} · 噪声 ${n2(o.noise ?? 0.1)}`
               : `按底图生成 · 强度 ${n2(o.strength)} · 噪声 ${n2(o.noise)}`;
 
+function VersionPeekPop({
+  peekStore,
+  menuOpen,
+  tabId,
+  peekTimer,
+  leavePeek,
+  delta,
+}: {
+  peekStore: PeekStore;
+  menuOpen: boolean;
+  tabId: string;
+  peekTimer: React.RefObject<number>;
+  leavePeek: (e: ReactPointerEvent) => void;
+  delta: (v: WorkVersion) => ReturnType<typeof versionDiff>;
+}) {
+  const peek = useSyncExternalStore(peekStore.subscribe, peekStore.get);
+  return (
+    <Pop
+      open={!!peek && !menuOpen}
+      onClose={() => peekStore.set(null)}
+      anchor={peek && !peek.img ? `[data-peek="${peek.key}"]` : undefined}
+      point={peek?.img?.at}
+      place="right-top"
+      className={`popover ver-peek scroll ${peek?.img ? 'img' : ''}`}
+      passive
+      deps={[peek?.key]}
+    >
+      {peek && (
+        <div
+          className="vp-in"
+          onPointerEnter={() => clearTimeout(peekTimer.current)}
+          onPointerLeave={leavePeek}
+        >
+          {peek.img ? (
+            <PeekPicture img={peek.img} tab={tabId} />
+          ) : (
+            <VersionDifference
+              diff={delta(peek.v)}
+              title={peek.title}
+              against={peek.against}
+              redraw={isRedraw(peek.v)}
+            />
+          )}
+        </div>
+      )}
+    </Pop>
+  );
+}
+
 export function Versions({ tab, before }: { tab: CommandTab; before?: () => Promise<void> }) {
   const {
     ratio,
@@ -189,8 +247,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
     rz,
     scroll,
     peekTimer,
-    setPeek,
-    peek,
+    peekStore,
     menu,
     unhover,
     setMenu,
@@ -203,6 +260,8 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
   // Ctrl（macOS 是 Command）点两张缩略图：两张对比（1.8.1）；先点的那张虚线框标着
   const [pick, setPick] = useState<CompareSide | null>(null);
   const [map, setMap] = useState(false);
+  const mapEverOpened = useRef(false);
+  if (map) mapEverOpened.current = true;
   const [branchMenu, setBranchMenu] = useState(false);
   // 换标签页、切到别的页面就关，不变成另一张图的总览（doc/design.md 2.11）
   useLeave(map, () => setMap(false), tab.id);
@@ -308,7 +367,13 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
                 : undefined
             }
             onPointerEnter={(e) =>
-              imgPeek(e, v, { id: img.projectId, ...imgLabel(v, img.projectId) })
+              imgPeek(e, v, {
+                id: img.projectId,
+                ...(img.imagePath
+                  ? { path: img.imagePath, image: { id: img.projectId, nsfw: img.nsfw } }
+                  : {}),
+                ...imgLabel(v, img.projectId),
+              })
             }
             onClick={(e) => {
               e.stopPropagation();
@@ -317,7 +382,16 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
             }}
             onContextMenu={ctx(() => thumbMenu(v, img.projectId))}
           >
-            <Thumb id={img.projectId} tab={tab.id} />
+            <Thumb
+              id={img.projectId}
+              path={img.thumbnailPath || img.imagePath}
+              image={
+                img.thumbnailPath || img.imagePath
+                  ? { id: img.projectId, nsfw: img.nsfw }
+                  : undefined
+              }
+              tab={tab.id}
+            />
           </span>
         ),
       });
@@ -404,7 +478,33 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
       </span>,
     ];
   };
-  const collapsibleFolders = allCollapsibleFolderIds(versions, tree);
+  const collapsibleFolders = useMemo(
+    () => allCollapsibleFolderIds(versions, tree),
+    [versions, tree],
+  );
+  const derivedByVersion = useMemo(() => {
+    const map = new Map<string, typeof derived>();
+    for (const d of derived) {
+      const id = d.source.versionId;
+      if (!id) continue;
+      const arr = map.get(id);
+      if (arr) arr.push(d);
+      else map.set(id, [d]);
+    }
+    return map;
+  }, [derived]);
+  const directory = useMemo(
+    () =>
+      current
+        ? buildVersionDirectory(versions, tree, {
+            currentId: current.id,
+            activeBranchId: activeBranch?.branchId,
+            collapsedFolders,
+            filterMode,
+          })
+        : [],
+    [versions, tree, current?.id, activeBranch?.branchId, collapsedFolders, filterMode],
+  );
   const hasBranches = collapsibleFolders.length > 0;
   const allFoldersCollapsed =
     hasBranches && collapsibleFolders.every((id) => collapsedFolders.has(id));
@@ -427,7 +527,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
       render: (gone) => (
         <div
           key={`new-${job.id}`}
-          data-flip=""
+          data-flip={`new-${job.id}`}
           data-exit="lift"
           data-enter="fade"
           className={`ver-row ${gone ? 'leaving' : ''}`}
@@ -470,12 +570,6 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
   // 显式类 Git 分支目录树（固定顺序不跳动，彩色虚线纵向标注线，双击分支切换 HEAD）
   const rows: Row[] = [];
   if (current) {
-    const directory = buildVersionDirectory(versions, tree, {
-      currentId: current.id,
-      activeBranchId: activeBranch?.branchId,
-      collapsedFolders,
-      filterMode,
-    });
     const draftAnchorId =
       activeBranch && current.branchId !== activeBranch.branchId
         ? activeBranch.versions.at(-1)?.id || current.id
@@ -489,7 +583,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
           render: (gone) => (
             <div
               key={entry.key}
-              data-flip=""
+              data-flip={entry.key}
               data-exit="lift"
               data-enter="fade"
               className={`ver-row ${gone ? 'leaving' : ''}`}
@@ -533,7 +627,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
           render: (gone) => (
             <div
               key={entry.key}
-              data-flip=""
+              data-flip={entry.key}
               data-exit="lift"
               data-enter="fade"
               className={`ver-row ${gone ? 'leaving' : ''}`}
@@ -639,7 +733,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
 
       const v = entry.version;
       const on = v.id === current.id;
-      const spawned = derived.filter((d) => d.source.versionId === v.id);
+      const spawned = derivedByVersion.get(v.id) || [];
       const count =
         v.images.filter((i) => !i.deleted).length + (firstImage(v) === v.project.id ? 1 : 0);
       const busy = active.some(({ targetVersionId }) => targetVersionId === v.id);
@@ -662,7 +756,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
         render: (gone) => (
           <div
             key={entry.key}
-            data-flip=""
+            data-flip={entry.key}
             data-exit="lift"
             data-enter="fade"
             className={`ver-row ${gone ? 'leaving' : ''}`}
@@ -838,7 +932,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
           render: (gone) => (
             <div
               key="draft"
-              data-flip=""
+              data-flip="draft"
               data-exit="lift"
               data-enter="fade"
               className={`ver-row ${gone ? 'leaving' : ''}`}
@@ -882,7 +976,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
           render: (gone) => (
             <div
               key={`q-${j.id}`}
-              data-flip=""
+              data-flip={`q-${j.id}`}
               data-exit="lift"
               data-enter="fade"
               className={`ver-row ${gone ? 'leaving' : ''}`}
@@ -984,7 +1078,7 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
       ref={col}
       data-feature="versions"
       // 大图卡片不接指针：离开版本栏一定关掉，哪一行漏了也不会一直留着
-      onPointerLeave={() => peek?.img && unhover()}
+      onPointerLeave={() => peekStore.get()?.img && unhover()}
     >
       {rz.handle}
       <div className="col-h">
@@ -1105,13 +1199,16 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
         </div>
       )}
       <SnapshotSwap swapKey={shownTab} root={scroll} />
-      <FlipScope root={scroll}>
+      <FlipScope
+        root={scroll}
+        watchKey={`${shownTab}|${shown.map((r) => `${r.key}:${r.leaving ? 1 : 0}`).join('|')}|${folded.size}|${open.join(',')}`}
+      >
         <div
           className="scroll"
           ref={scroll}
           onScroll={() => {
             clearTimeout(peekTimer.current);
-            setPeek(null);
+            peekStore.set(null);
           }}
         >
           {/* 外面再包一层带标签页的 key：行自己的 key（ver-版本号）在两个标签页里会重复 */}
@@ -1120,79 +1217,62 @@ export function Versions({ tab, before }: { tab: CommandTab; before?: () => Prom
           ))}
         </div>
       </FlipScope>
-      <Pop
-        open={!!peek && !menu}
-        onClose={() => setPeek(null)}
-        anchor={peek && !peek.img ? `[data-peek="${peek.key}"]` : undefined}
-        point={peek?.img?.at}
-        place="right-top"
-        className={`popover ver-peek scroll ${peek?.img ? 'img' : ''}`}
-        passive
-        deps={[peek?.key]}
-      >
-        {peek && (
-          <div
-            className="vp-in"
-            onPointerEnter={() => clearTimeout(peekTimer.current)}
-            onPointerLeave={leavePeek}
-          >
-            {peek.img ? (
-              <PeekPicture img={peek.img} tab={tab.id} />
-            ) : (
-              <VersionDifference
-                diff={delta(peek.v)}
-                title={peek.title}
-                against={peek.against}
-                redraw={isRedraw(peek.v)}
-              />
-            )}
-          </div>
-        )}
-      </Pop>
-      <BranchMap
-        open={map}
-        onClose={() => setMap(false)}
-        tab={tab.id}
-        versions={versions}
-        current={current}
-        tree={tree}
-        name={name}
-        firstImage={firstImage}
+      <VersionPeekPop
+        peekStore={peekStore}
+        menuOpen={!!menu}
+        tabId={tab.id}
+        peekTimer={peekTimer}
+        leavePeek={leavePeek}
         delta={delta}
-        // 右键菜单和版本行一样；改名就地弹在卡片旁边，其余的（删除、挑图……）先关掉总览再做
-        menuFor={(v) =>
-          renameMenu(v, `[data-map="${v.id}"]`, false, true).map((e) =>
-            typeof e === 'object' &&
-            'onSelect' in e &&
-            e.onSelect &&
-            !String(e.label).startsWith('重命名')
-              ? {
-                  ...e,
-                  onSelect: () => {
-                    setMap(false);
-                    e.onSelect?.();
-                  },
-                }
-              : e,
-          )
-        }
-        onGo={(v, imageId) => {
-          setMap(false);
-          void go(v, imageId);
-        }}
-        // 对比开在总览上面，关掉对比回到总览接着看（用户 11-01）
-        onCompare={(a, b) => {
-          openCompare(
-            tab.id,
-            { versionId: a.v.id, imageId: a.imageId },
-            { versionId: b.v.id, imageId: b.imageId },
-          );
-        }}
-        onPick={(v) => {
-          setMap(false);
-          openPick(tab.id, v.id);
-        }}
       />
+      {mapEverOpened.current && (
+        <Suspense fallback={null}>
+          <BranchMap
+            open={map}
+            onClose={() => setMap(false)}
+            tab={tab.id}
+            versions={versions}
+            current={current}
+            tree={tree}
+            name={name}
+            firstImage={firstImage}
+            delta={delta}
+            // 右键菜单和版本行一样；改名就地弹在卡片旁边，其余的（删除、挑图……）先关掉总览再做
+            menuFor={(v) =>
+              renameMenu(v, `[data-map="${v.id}"]`, false, true).map((e) =>
+                typeof e === 'object' &&
+                'onSelect' in e &&
+                e.onSelect &&
+                !String(e.label).startsWith('重命名')
+                  ? {
+                      ...e,
+                      onSelect: () => {
+                        setMap(false);
+                        e.onSelect?.();
+                      },
+                    }
+                  : e,
+              )
+            }
+            onGo={(v, imageId) => {
+              setMap(false);
+              void go(v, imageId);
+            }}
+            // 对比开在总览上面，关掉对比回到总览接着看（用户 11-01）
+            onCompare={(a, b) => {
+              openCompare(
+                tab.id,
+                { versionId: a.v.id, imageId: a.imageId },
+                { versionId: b.v.id, imageId: b.imageId },
+              );
+            }}
+            onPick={(v) => {
+              setMap(false);
+              openPick(tab.id, v.id);
+            }}
+          />
+        </Suspense>
+      )}
       <ContextMenu at={menu?.at || null} onClose={() => setMenu(null)} items={menu?.items || []} />
       {dialog}
       {sharedDialog}

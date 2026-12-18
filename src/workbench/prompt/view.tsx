@@ -248,7 +248,10 @@ export function renderPromptView({
             </div>
             {tidy.bar}
             <div className="swap pane-swap">
-              <FlipScope root={scroll}>
+              <FlipScope
+                root={scroll}
+                watchKey={`${textMode ? 't' : 'b'}:${polarity}:${view.viewMode}:${view.language}:${drag ? `${drag.to}:${drag.index}:${drag.out ? 1 : 0}` : ''}:${doc.scopes.map((s) => `${s.scope.key}:${s.blocks.map((b) => `${b.type}:${b.tags.length}`).join(',')}`).join('|')}`}
+              >
                 <div className="scroll" ref={scroll}>
                   <div className="swap">
                     {/* 当前这份排在前面：离开的叠在上面淡出，querySelector 先找到当前的 */}

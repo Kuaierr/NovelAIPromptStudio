@@ -11,7 +11,7 @@ import { mediaUrl } from '../lib/imageStage.js';
 import { workbenchTabHasChanges } from '../lib/workbenchSession.js';
 import { invokeUI } from '../lib/commands';
 import { generationParameters, modelDisplayName } from '../library/presentation';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { useVersionList, readVersions, readVersionImage, versionLists } from '../state/versions';
 import { Icon } from '../kit/controls';
 import { ContextMenu, type MenuEntry } from '../kit/menu';
@@ -55,8 +55,8 @@ const midEll = (s: string, max: number) =>
 type EditorAt = { tabId: string; id: string; path: string; image: BlurImage };
 export function WorkbenchImage({ tab, dir = 0, ...p }: ImageProps) {
   const notify = useNotifications();
-  const generation = useGeneration();
-  const relay = generation.settings.connection === 'relay';
+  const hasToken = useGenerationSelector((s) => s.settings.hasToken);
+  const relay = useGenerationSelector((s) => s.settings.connection === 'relay');
   const image = tab.project as (ImageProject & { vibes?: Vibe[] }) | null;
   const [missing, setMissing] = useState(!!tab.error);
   const [sharedDialog, askShared] = useSharedTrash();
@@ -73,7 +73,7 @@ export function WorkbenchImage({ tab, dir = 0, ...p }: ImageProps) {
   const [version, setVersion] = useState<WorkVersion | null>(null);
   const [members, setMembers] = useState<ImageRecord[]>([]);
   const [refresh, setRefresh] = useState(0);
-  const versionList = useVersionList(tab, generation.settings.hasToken);
+  const versionList = useVersionList(tab, hasToken);
   const [viewer, setViewer] = useState<number | null>(null);
   const [menu, setMenu] = useState<[number, number] | null>(null);
   const [vibe, setVibe] = useState<number | null>(null);
@@ -123,7 +123,7 @@ export function WorkbenchImage({ tab, dir = 0, ...p }: ImageProps) {
   }, [tab.id]);
   useEffect(() => setMissing(!!tab.error), [image?.image_path, tab.error]);
   useEffect(() => {
-    if (!generation.settings.hasToken) {
+    if (!hasToken) {
       setVersion(null);
       setMembers([]);
       return;
@@ -141,7 +141,19 @@ export function WorkbenchImage({ tab, dir = 0, ...p }: ImageProps) {
         const v = r.versions.find((x) => x.id === tab.versionId) || r.versions[0];
         if (!v) return;
         const list = await Promise.all(
-          v.images.filter((i) => !i.deleted).map((i) => readVersionImage(i.projectId)),
+          v.images
+            .filter((i) => !i.deleted)
+            .map((i) =>
+              i.imagePath
+                ? Promise.resolve({
+                    id: i.projectId,
+                    image_path: i.imagePath,
+                    thumbnail_path: i.thumbnailPath || i.imagePath,
+                    nsfw: i.nsfw,
+                    metadata: { width: i.width || 0, height: i.height || 0 },
+                  } as unknown as ImageRecord)
+                : readVersionImage(i.projectId),
+            ),
         );
         if (!live) return;
         setVersion(v);
@@ -153,7 +165,7 @@ export function WorkbenchImage({ tab, dir = 0, ...p }: ImageProps) {
     return () => {
       live = false;
     };
-  }, [tab.id, tab.versionId, versionList, refresh, generation.settings.hasToken]);
+  }, [tab.id, tab.versionId, versionList, refresh, hasToken]);
   useEffect(
     () =>
       window.studio?.onCommandEvent((e) => {
@@ -437,7 +449,7 @@ export function WorkbenchImage({ tab, dir = 0, ...p }: ImageProps) {
             <div key={key} className={`canvas-blank ${leaving ? 'leaving' : ''}`} data-enter="fade">
               <img src={blankSrc} alt="" draggable={false} />
               <span>{blankText}</span>
-              {!gone && !generation.settings.hasToken && p.onConfigure && (
+              {!gone && !hasToken && p.onConfigure && (
                 <p className="blank-setup">
                   生成前需要在设置中填写 NovelAI 令牌或中转站
                   <button className="btn quiet sm" onClick={p.onConfigure}>

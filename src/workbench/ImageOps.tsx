@@ -10,7 +10,7 @@ import { invokeUI } from '../lib/commands';
 import type { EnhanceScale } from '../shared/generation';
 import { FREE_STEPS, MEDIUM_FIXED, MODEL_CAPS, PARAMETER_LIMITS } from '../shared/params';
 import type { ImageProject } from '../shared/types';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 
 type Op = 'upscale' | 'enhance' | 'variations';
 type Estimate = Awaited<ReturnType<typeof invokeUI<'generate.estimate-op'>>>;
@@ -55,7 +55,7 @@ export function ImageOps({
   onOpen: (op: Op | '') => void;
 }) {
   const notify = useNotifications();
-  const relay = useGeneration().settings.connection === 'relay';
+  const relay = useGenerationSelector((s) => s.settings.connection === 'relay');
   const [magnitude, setMagnitude] = useState<'1' | '2' | '3' | '4' | '5'>('2');
   const [scale, setScale] = useState<string>('1.5');
   // 变体张数：同一次运行里记住上次选的

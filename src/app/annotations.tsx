@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { invokeResult, invokeUI } from '../lib/commands';
 import {
   allPromptTags,
@@ -45,6 +46,31 @@ export function useWorkbenchAnnotations({
     }, 500);
   };
 
+  const structureTimer = useRef<number | undefined>(undefined);
+  const pendingStructure = useRef<{
+    filePath: string;
+    structure: ImageProject['prompt_structure'];
+    projectId?: string;
+  } | null>(null);
+  const flushStructure = () => {
+    window.clearTimeout(structureTimer.current);
+    structureTimer.current = undefined;
+    const payload = pendingStructure.current;
+    if (!payload) return;
+    pendingStructure.current = null;
+    void invokeUI('workbench.save-structure', payload).then((result) => {
+      if (!result.ok) showToast(result.error || '保存块类型和译文失败', 'error');
+    });
+  };
+  useEffect(() => {
+    const onFlush = () => flushStructure();
+    window.addEventListener('nps:flush-text', onFlush);
+    return () => {
+      window.removeEventListener('nps:flush-text', onFlush);
+      flushStructure();
+    };
+  }, []);
+
   const updateWorkbenchProject = (nextProject: ImageProject) => {
     if (!activeTab) return;
     const updated = {
@@ -59,13 +85,15 @@ export function useWorkbenchAnnotations({
       })),
     );
     scheduleAnnotations(updated);
-    void invokeUI('workbench.save-structure', {
-      filePath: activeTab.source.path,
-      structure: updated.prompt_structure,
-      projectId: activeTab.source.projectId,
-    }).then((result) => {
-      if (!result.ok) showToast(result.error || '保存块类型和译文失败', 'error');
-    });
+    if (activeTab.source.path) {
+      pendingStructure.current = {
+        filePath: activeTab.source.path,
+        structure: updated.prompt_structure,
+        projectId: activeTab.source.projectId,
+      };
+      window.clearTimeout(structureTimer.current);
+      structureTimer.current = window.setTimeout(flushStructure, 400);
+    }
   };
 
   const translateWorkbenchTags = async (entries: Parameters<EditorProps['onTranslateTags']>[0]) => {

@@ -111,6 +111,36 @@ export function createWorkSharing(connection, versions, atomic) {
   }
   const changes = connection.prepare('SELECT value AS count FROM work_refs_clock');
   const dataVersion = connection.prepare('PRAGMA data_version');
+  const stmtHasSavedWorks = connection.prepare('SELECT 1 FROM saved_works LIMIT 1');
+  const stmtOriginRefsByImage = connection.prepare(
+    `SELECT w.id,json_extract(w.origin_json,'$.name') AS name
+      FROM works w JOIN saved_works s ON s.work_id=w.id JOIN projects p ON p.id=?
+      WHERE p.deleted_at='' AND w.id NOT IN (SELECT work_id FROM removed_originals)
+      AND json_extract(w.origin_json,'$.blank') IS NOT 1
+      AND p.id=COALESCE(
+        (SELECT original.id FROM projects original WHERE original.id=json_extract(w.origin_json,'$.id')),
+        (SELECT original.id FROM projects original WHERE json_extract(w.origin_json,'$.image_path') != ''
+          AND original.image_path=json_extract(w.origin_json,'$.image_path') LIMIT 1))`,
+  );
+  const stmtVersionRefsByImage = connection.prepare(
+    `SELECT DISTINCT v.work_id,v.id,v.number,json_extract(w.origin_json,'$.name') AS name
+      FROM version_images i JOIN work_versions v ON v.id=i.version_id JOIN works w ON w.id=v.work_id
+      JOIN saved_works s ON s.work_id=w.id JOIN projects p ON p.id=i.project_id
+      WHERE i.project_id=? AND p.deleted_at='' AND v.id NOT IN (SELECT version_id FROM deleted_versions)
+      ORDER BY v.number,i.rowid`,
+  );
+  const stmtAllSavedWorks = connection.prepare(
+    `SELECT w.id,json_extract(w.origin_json,'$.id') AS imageId,json_extract(w.origin_json,'$.image_path') AS imagePath,json_extract(w.origin_json,'$.blank') AS blank,json_extract(w.origin_json,'$.name') AS name,r.work_id AS removed FROM works w
+      JOIN saved_works s ON s.work_id=w.id LEFT JOIN removed_originals r ON r.work_id=w.id`,
+  );
+  const stmtAllProjects = connection.prepare('SELECT id,image_path,deleted_at FROM projects');
+  const stmtAllVersionRefs = connection.prepare(
+    `SELECT DISTINCT i.project_id,v.work_id,v.id,v.number
+      FROM version_images i JOIN work_versions v ON v.id=i.version_id
+      JOIN saved_works s ON s.work_id=v.work_id JOIN projects p ON p.id=i.project_id
+      WHERE p.deleted_at='' AND v.id NOT IN (SELECT version_id FROM deleted_versions)
+      ORDER BY v.number,i.rowid`,
+  );
   function workRefs(imageId) {
     const displayNames = resolveNames();
     // Both same-connection writes and external writers invalidate ownership.
@@ -131,32 +161,14 @@ export function createWorkSharing(connection, versions, atomic) {
       result.get(id).push(ref);
     };
     if (imageId !== undefined) {
-      for (const row of connection
-        .prepare(
-          `SELECT w.id,json_extract(w.origin_json,'$.name') AS name
-        FROM works w JOIN saved_works s ON s.work_id=w.id JOIN projects p ON p.id=?
-        WHERE p.deleted_at='' AND w.id NOT IN (SELECT work_id FROM removed_originals)
-        AND json_extract(w.origin_json,'$.blank') IS NOT 1
-        AND p.id=COALESCE(
-          (SELECT original.id FROM projects original WHERE original.id=json_extract(w.origin_json,'$.id')),
-          (SELECT original.id FROM projects original WHERE json_extract(w.origin_json,'$.image_path') != ''
-            AND original.image_path=json_extract(w.origin_json,'$.image_path') LIMIT 1))`,
-        )
-        .all(imageId))
+      if (!stmtHasSavedWorks.get()) return result;
+      for (const row of stmtOriginRefsByImage.all(imageId))
         add(imageId, {
           workId: row.id,
           role: 'origin',
           workName: displayNames.get(row.id) || row.name || '',
         });
-      for (const row of connection
-        .prepare(
-          `SELECT DISTINCT v.work_id,v.id,v.number,json_extract(w.origin_json,'$.name') AS name
-        FROM version_images i JOIN work_versions v ON v.id=i.version_id JOIN works w ON w.id=v.work_id
-        JOIN saved_works s ON s.work_id=w.id JOIN projects p ON p.id=i.project_id
-        WHERE i.project_id=? AND p.deleted_at='' AND v.id NOT IN (SELECT version_id FROM deleted_versions)
-        ORDER BY v.number,i.rowid`,
-        )
-        .all(imageId))
+      for (const row of stmtVersionRefsByImage.all(imageId))
         add(imageId, {
           workId: row.work_id,
           role: 'version',
@@ -166,17 +178,12 @@ export function createWorkSharing(connection, versions, atomic) {
         });
       return result;
     }
-    const works = connection
-      .prepare(
-        `SELECT w.id,json_extract(w.origin_json,'$.id') AS imageId,json_extract(w.origin_json,'$.image_path') AS imagePath,json_extract(w.origin_json,'$.blank') AS blank,json_extract(w.origin_json,'$.name') AS name,r.work_id AS removed FROM works w
-      JOIN saved_works s ON s.work_id=w.id LEFT JOIN removed_originals r ON r.work_id=w.id`,
-      )
-      .all();
+    const works = stmtAllSavedWorks.all();
     if (!works.length) {
       if (!connection.isTransaction) cachedRefs = { stamp, result, names: new Map(displayNames) };
       return result;
     }
-    const images = connection.prepare('SELECT id,image_path,deleted_at FROM projects').all();
+    const images = stmtAllProjects.all();
     const byId = new Map(images.map((p) => [p.id, p]));
     const byPath = new Map();
     for (const p of images) if (!byPath.has(p.image_path)) byPath.set(p.image_path, p);
@@ -189,15 +196,7 @@ export function createWorkSharing(connection, versions, atomic) {
       if (!origin.blank && !w.removed && image && !image.deleted_at)
         add(image.id, { workId: w.id, role: 'origin', workName: names.get(w.id) });
     }
-    for (const row of connection
-      .prepare(
-        `SELECT DISTINCT i.project_id,v.work_id,v.id,v.number
-      FROM version_images i JOIN work_versions v ON v.id=i.version_id
-      JOIN saved_works s ON s.work_id=v.work_id JOIN projects p ON p.id=i.project_id
-      WHERE p.deleted_at='' AND v.id NOT IN (SELECT version_id FROM deleted_versions)
-      ORDER BY v.number,i.rowid`,
-      )
-      .all()) {
+    for (const row of stmtAllVersionRefs.all()) {
       if (names.has(row.work_id))
         add(row.project_id, {
           workId: row.work_id,

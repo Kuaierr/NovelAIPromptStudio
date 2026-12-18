@@ -49,15 +49,39 @@ export function usePromptState(p: EditorProps) {
   const tidy = useTidy(p);
   // 随机池传进去：随机块写的池子不存在、条目不够时标黄（2.44）
   const pools = usePools();
-  const doc = useMemo(
-    () =>
-      createPromptDocument(
-        p.project,
-        {},
-        pools.map((x) => ({ name: x.name, entries: x.entries })),
-      ),
-    [p.project, pools],
+  const poolInputs = useMemo(
+    () => pools.map((x) => ({ name: x.name, entries: x.entries })),
+    [pools],
   );
+  // 出图完成仅更新 image_path / seed / extra_json 时不重建提示词文档，避免右侧 60~200 个 Tag 误重算与布局扫描
+  const docCache = useRef<{ sig: string; pools: typeof poolInputs; doc: PromptDocument } | null>(
+    null,
+  );
+  const promptSig = useMemo(
+    () =>
+      JSON.stringify([
+        p.project.tags,
+        p.project.prompt_structure,
+        p.project.metadata?.prompt_raw || '',
+        p.project.metadata?.negative_prompt || '',
+        p.project.metadata?.model || '',
+        p.project.params?.model || '',
+        p.project.params?.quality ?? null,
+        p.project.params?.uc ?? null,
+      ]),
+    [p.project],
+  );
+  const doc = useMemo(() => {
+    if (
+      docCache.current &&
+      docCache.current.sig === promptSig &&
+      docCache.current.pools === poolInputs
+    )
+      return docCache.current.doc;
+    const next = createPromptDocument(p.project, {}, poolInputs);
+    docCache.current = { sig: promptSig, pools: poolInputs, doc: next };
+    return next;
+  }, [promptSig, poolInputs]);
   const entries = useMemo(() => documentTags(doc), [doc]);
   // V5 控制词：同一节里同一个互斥组（复杂度、年代感）写了两档时画黄框
   const ctlClash = useMemo(
@@ -80,8 +104,10 @@ export function usePromptState(p: EditorProps) {
     p.onUpdateProject(project);
     return true;
   };
-  const save = (next: PromptDocument) =>
-    update({ ...p.project, ...promptDocumentProject(next) } as ImageProject);
+  const save = (next: PromptDocument) => {
+    const { tags, prompt_structure } = promptDocumentProject(next);
+    return update({ ...projectRef.current, tags, prompt_structure } as ImageProject);
+  };
   const guard = (fn: () => void) => {
     try {
       fn();
@@ -228,14 +254,22 @@ export function usePromptState(p: EditorProps) {
 
   // ---------- 多选 ----------
   const [selected, setSelected] = useState<string[]>([]);
-  const chosen = entries.filter((e) => selected.includes(e.key));
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const chosen = useMemo(
+    () => entries.filter((e) => selectedSet.has(e.key)),
+    [entries, selectedSet],
+  );
   const lastClicked = useRef('');
   useEffect(() => setSelected((s) => s.filter((k) => entries.some((e) => e.key === k))), [entries]);
-  const copyContext = copyVisiblePromptDocument(doc, {
-    filters: { query, polarity, category: 'All', domain: 'all' },
-    expandedScopeKeys: [],
-    selectedKeys: selected,
-  });
+  const copyContext = useMemo(
+    () =>
+      copyVisiblePromptDocument(doc, {
+        filters: { query, polarity, category: 'All', domain: 'all' },
+        expandedScopeKeys: [],
+        selectedKeys: selected,
+      }),
+    [doc, query, polarity, selected],
+  );
   const negativeOnly =
     copyContext.entries.length > 0 &&
     copyContext.entries.every((x: { scopePolarity: string }) => x.scopePolarity === 'undesired');
@@ -256,17 +290,28 @@ export function usePromptState(p: EditorProps) {
       negativeOnly ? '负面 Tag' : '',
       copyContext.automaticIgnored,
     );
-  const automaticCount = doc.scopes
-    .filter((s) => s.scope.polarity === 'prompt')
-    .reduce((n, s) => n + (s.scope.automation?.tagCount || 0), 0);
-  const negativeText = doc.scopes
-    .filter((s) => s.scope.polarity === 'undesired')
-    .map((s) => copyPromptDocumentScope(doc, s.scope.key))
-    .filter(Boolean)
-    .join('\n');
-  const negativeCount = entries.filter(
-    (e) => doc.scopes[e.section].scope.polarity === 'undesired' && !e.automatic,
-  ).length;
+  const automaticCount = useMemo(
+    () =>
+      doc.scopes
+        .filter((s) => s.scope.polarity === 'prompt')
+        .reduce((n, s) => n + (s.scope.automation?.tagCount || 0), 0),
+    [doc],
+  );
+  const negativeText = useMemo(
+    () =>
+      doc.scopes
+        .filter((s) => s.scope.polarity === 'undesired')
+        .map((s) => copyPromptDocumentScope(doc, s.scope.key))
+        .filter(Boolean)
+        .join('\n'),
+    [doc],
+  );
+  const negativeCount = useMemo(
+    () =>
+      entries.filter((e) => doc.scopes[e.section].scope.polarity === 'undesired' && !e.automatic)
+        .length,
+    [entries, doc],
+  );
   const mixedSelection =
     chosen.some((e) => doc.scopes[e.section].scope.polarity === 'prompt') &&
     chosen.some((e) => doc.scopes[e.section].scope.polarity === 'undesired');

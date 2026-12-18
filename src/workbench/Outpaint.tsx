@@ -9,7 +9,7 @@ import { Icon, Switch } from '../kit/controls';
 import { useNotifications } from '../kit/toast';
 import { markLoaded } from '../kit/alpha';
 import { invokeUI } from '../lib/commands';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { BlurImg, type BlurImage } from '../kit/blur';
 
 type Edges = { top: number; right: number; bottom: number; left: number };
@@ -97,7 +97,7 @@ function Editor(
   p: OutpaintProps & { leaving: boolean; nodeRef: React.RefObject<HTMLElement | null> },
 ) {
   const notify = useNotifications();
-  const relay = useGeneration().settings.connection === 'relay';
+  const relay = useGenerationSelector((s) => s.settings.connection === 'relay');
   const key = keyOf(p.tabId, p.imageId);
   const before = saved.get(key);
   const ov = useRef<HTMLDivElement>(null);

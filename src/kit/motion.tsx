@@ -16,21 +16,51 @@ import {
 } from 'react';
 
 const root = () => document.documentElement;
+let tokenEpoch = 0;
+let tokenSig = '';
+const tokenNumCache = new Map<string, number>();
+let cachedEaseMove: string | null = null;
+let tokenListenersReady = false;
+function syncTokenCache() {
+  if (!tokenListenersReady && typeof window !== 'undefined') {
+    tokenListenersReady = true;
+    window.addEventListener('resize', () => {
+      tokenEpoch++;
+    });
+  }
+  const el = root();
+  const sig = `${tokenEpoch}|${el.dataset.theme || ''}|${el.dataset.motion || ''}|${el.dataset.primary || ''}|${el.dataset.platform || ''}|${el.getAttribute('style') || ''}|${el.className}`;
+  if (sig !== tokenSig) {
+    tokenSig = sig;
+    tokenNumCache.clear();
+    cachedEaseMove = null;
+  }
+}
 /**
  * 读一个令牌的数值（`--dur-2`、`--thumb-gap`……）：时长换成毫秒，长度是像素。
  * 正式版的 CSS 压缩会把 240ms 写成 .24s（用户 10-21：1.5.1 里拖拽松手没有归位动效），所以要认单位。
  */
 export function ms(name: string) {
+  syncTokenCache();
+  const hit = tokenNumCache.get(name);
+  if (hit !== undefined) return hit;
   const value = getComputedStyle(root()).getPropertyValue(name).trim();
   const n = parseFloat(value) || 0;
-  return /[^m]s$/.test(value) ? n * 1000 : n;
+  const parsed = /[^m]s$/.test(value) ? n * 1000 : n;
+  tokenNumCache.set(name, parsed);
+  return parsed;
 }
 export const motionOff = () => root().dataset.motion === 'off';
 /** --dur-1 / --dur-2 / --dur-3，动效关闭时是 0。 */
 export function dur(k: 1 | 2 | 3) {
   return motionOff() ? 0 : ms(`--dur-${k}`);
 }
-export const easeMove = () => getComputedStyle(root()).getPropertyValue('--ease-move').trim();
+export const easeMove = () => {
+  syncTokenCache();
+  if (cachedEaseMove === null)
+    cachedEaseMove = getComputedStyle(root()).getPropertyValue('--ease-move').trim();
+  return cachedEaseMove;
+};
 const EASE_OUT = 'cubic-bezier(0.2, 0.8, 0.2, 1)';
 
 /**
@@ -168,41 +198,61 @@ export function useExitList<T>(items: T[], keyOf: (item: T) => string): Exiting<
 }
 
 type Snapshot = Map<string, DOMRect | number>;
+const flipKey = (n: HTMLElement) => n.dataset.flip || n.dataset.key || '';
 function capture(el: HTMLElement | null): Snapshot {
   const m: Snapshot = new Map();
-  if (!el) return m;
+  if (!el || (!dur(3) && !dur(1))) return m;
   el.querySelectorAll<HTMLElement>('[data-flip]').forEach((n) => {
-    if (n.dataset.key) m.set(n.dataset.key, n.getBoundingClientRect());
+    const key = flipKey(n);
+    if (key) m.set(key, n.getBoundingClientRect());
   });
   el.querySelectorAll<HTMLElement>('[data-grow]').forEach((n) => {
-    if (n.dataset.key) m.set(`h:${n.dataset.key}`, n.offsetHeight);
+    const key = n.dataset.key;
+    if (key) m.set(`h:${key}`, n.offsetHeight);
   });
   return m;
 }
 function play(el: HTMLElement | null, before: Snapshot) {
-  if (!el || !dur(3)) return;
+  const moveDur = dur(3);
+  if (!el || !moveDur || !before.size) return;
+  const moveEase = easeMove();
+  // 阶段 1：批量读取全部目标几何信息，避免在循环内读写交替引发 O(N) 次强制同步回流
+  const grows: { n: HTMLElement; h0: number; h1: number }[] = [];
   el.querySelectorAll<HTMLElement>('[data-grow]').forEach((n) => {
-    const h0 = before.get(`h:${n.dataset.key}`) as number | undefined,
-      h1 = n.offsetHeight;
-    if (h0 == null || Math.abs(h0 - h1) < 1) return;
-    n.style.overflow = 'hidden';
-    n.animate([{ height: `${h0}px` }, { height: `${h1}px` }], {
-      duration: dur(3),
-      easing: easeMove(),
-    }).onfinish = () => {
-      n.style.overflow = '';
-    };
+    const h0 = before.get(`h:${n.dataset.key}`) as number | undefined;
+    if (h0 == null) return;
+    const h1 = n.offsetHeight;
+    if (Math.abs(h0 - h1) >= 1) grows.push({ n, h0, h1 });
   });
+  const flips: { n: HTMLElement; dx: number; dy: number }[] = [];
   el.querySelectorAll<HTMLElement>('[data-flip]').forEach((n) => {
-    const r0 = before.get(n.dataset.key || '') as DOMRect | undefined;
+    const key = flipKey(n);
+    const r0 = key ? (before.get(key) as DOMRect | undefined) : undefined;
     if (!r0 || n.classList.contains('leaving')) return;
     const r1 = n.getBoundingClientRect(),
       dx = r0.left - r1.left,
       dy = r0.top - r1.top;
-    if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+    if (Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5) flips.push({ n, dx, dy });
+  });
+  // 阶段 2：批量写入初始状态
+  for (const { n, h0, h1 } of grows) {
+    n.style.overflow = 'hidden';
+    n.animate([{ height: `${h0}px` }, { height: `${h1}px` }], {
+      duration: moveDur,
+      easing: moveEase,
+    }).onfinish = () => {
+      n.style.overflow = '';
+    };
+  }
+  if (!flips.length) return;
+  for (const { n, dx, dy } of flips) {
     n.style.transition = 'none';
     n.style.transform = `translate(${dx}px,${dy}px)`;
-    n.getBoundingClientRect();
+  }
+  // 阶段 3：整组仅触发 1 次同步回流以提交起始位置
+  void el.offsetHeight;
+  // 阶段 4：批量开启过渡动画
+  for (const { n } of flips) {
     n.style.transition =
       'transform var(--dur-3) var(--ease-move), opacity var(--dur-1) var(--ease-out)';
     n.style.transform = '';
@@ -213,7 +263,7 @@ function play(el: HTMLElement | null, before: Snapshot) {
       },
       { once: true },
     );
-  });
+  }
 }
 /**
  * 包住一块会让位的内容：每次重画前记下 [data-flip][data-key] 的位置和 [data-grow] 的高度，
@@ -276,30 +326,50 @@ export class SnapshotSwap extends Component<{
 
 export class FlipScope extends Component<{
   root: RefObject<HTMLElement | null>;
+  /** 仅在列表结构或顺序键变化时捕获几何，避免悬停、改字等无关渲染扫描整棵 DOM */
+  watchKey?: unknown;
   children: ReactNode;
 }> {
-  getSnapshotBeforeUpdate() {
+  getSnapshotBeforeUpdate(prev: { watchKey?: unknown }) {
+    if (this.props.watchKey !== undefined && prev.watchKey === this.props.watchKey) return null;
     return capture(this.props.root.current);
   }
-  componentDidUpdate(_p: unknown, _s: unknown, before: Snapshot) {
+  componentDidUpdate(_p: unknown, _s: unknown, before: Snapshot | null) {
+    if (!before || !before.size) return;
     const el = this.props.root.current;
-    el?.querySelectorAll<HTMLElement>('[data-exit="lift"].leaving:not([data-lifted])').forEach(
+    if (!el) return;
+    const lifts: { n: HTMLElement; left: number; top: number; width: number }[] = [];
+    const parentRects = new WeakMap<HTMLElement, DOMRect>();
+    el.querySelectorAll<HTMLElement>('[data-exit="lift"].leaving:not([data-lifted])').forEach(
       (n) => {
-        const r0 = before.get(n.dataset.key || '') as DOMRect | undefined,
-          p = n.offsetParent as HTMLElement | null;
+        const key = flipKey(n);
+        const r0 = key ? (before.get(key) as DOMRect | undefined) : undefined;
+        const p = n.offsetParent as HTMLElement | null;
         if (!r0 || !p) return;
-        const pr = p.getBoundingClientRect();
-        Object.assign(n.style, {
-          position: 'absolute',
-          margin: '0',
-          left: `${r0.left - pr.left + p.scrollLeft}px`,
-          top: `${r0.top - pr.top + p.scrollTop}px`,
-          width: `${r0.width}px`,
-          transform: '',
+        let pr = parentRects.get(p);
+        if (!pr) {
+          pr = p.getBoundingClientRect();
+          parentRects.set(p, pr);
+        }
+        lifts.push({
+          n,
+          left: r0.left - pr.left + p.scrollLeft,
+          top: r0.top - pr.top + p.scrollTop,
+          width: r0.width,
         });
-        n.dataset.lifted = '';
       },
     );
+    for (const { n, left, top, width } of lifts) {
+      Object.assign(n.style, {
+        position: 'absolute',
+        margin: '0',
+        left: `${left}px`,
+        top: `${top}px`,
+        width: `${width}px`,
+        transform: '',
+      });
+      n.dataset.lifted = '';
+    }
     play(el, before);
   }
   render() {

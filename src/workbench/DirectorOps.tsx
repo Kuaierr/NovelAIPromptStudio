@@ -9,7 +9,7 @@ import { useNotifications } from '../kit/toast';
 import { invokeUI } from '../lib/commands';
 import { Dropdown } from '../settings/parts';
 import type { DirectorEmotion, DirectorTool } from '../shared/generation';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 
 type Estimate = Awaited<ReturnType<typeof invokeUI<'generate.estimate-director'>>>;
 type Defry = 0 | 1 | 2 | 3 | 4 | 5;
@@ -103,7 +103,7 @@ export function DirectorOps({
   onTool: (tool: DirectorTool) => void;
 }) {
   const notify = useNotifications();
-  const relay = useGeneration().settings.connection === 'relay';
+  const relay = useGenerationSelector((s) => s.settings.connection === 'relay');
   const [prompt, setPrompt] = useState('');
   const [extra, setExtra] = useState('');
   const [emotion, setEmotion] = useState<DirectorEmotion>('happy');

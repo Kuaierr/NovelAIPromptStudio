@@ -1,10 +1,9 @@
-import { Activity } from 'react';
+import { Activity, lazy, Suspense, useRef, type ReactNode } from 'react';
 import GalleryPage from '../gallery/GalleryPage';
-import { FolderImport } from '../gallery/FolderImport';
-import { ZipImport } from '../gallery/ZipImport';
 import { Confirm } from '../kit/dialog';
 import { PageScope } from '../kit/layer';
 import { ContextMenu } from '../kit/menu';
+import { openChangelog } from '../lib/appEvents';
 import { writeClipboardText } from '../lib/clipboard';
 import { invokeUI } from '../lib/commands';
 import { writeActiveGalleryCollection } from '../lib/galleryCollections.js';
@@ -15,20 +14,39 @@ import {
   reorderWorkbenchTabs,
   updateWorkbenchTab,
 } from '../lib/workbenchSession.js';
-import { MaterialsPage } from '../materials/Materials';
-import SettingsPage from '../settings/SettingsPage';
 import type { CommandTab } from '../shared/commands';
 import type { ImageProject, LibraryCard } from '../shared/types';
 import { CloseAsk } from '../shell/CloseAsk';
 import { GenerationStatus } from '../shell/GenerationStatus';
-import { Onboarding } from '../shell/Onboarding';
 import { Spotlight } from '../kit/spotlight';
 import { NewsCard } from '../shell/News';
-import { openChangelog } from '../settings/About';
 import { Titlebar } from '../shell/Titlebar';
 import { WorkbenchTabs } from '../workbench/Tabs';
 import WorkbenchPage from '../workbench/WorkbenchPage';
-import { PromptImport } from '../workbench/PromptImport';
+
+const MaterialsPage = lazy(() =>
+  import('../materials/Materials').then((m) => ({ default: m.MaterialsPage })),
+);
+const SettingsPage = lazy(() => import('../settings/SettingsPage'));
+const FolderImport = lazy(() =>
+  import('../gallery/FolderImport').then((m) => ({ default: m.FolderImport })),
+);
+const ZipImport = lazy(() =>
+  import('../gallery/ZipImport').then((m) => ({ default: m.ZipImport })),
+);
+const PromptImport = lazy(() =>
+  import('../workbench/PromptImport').then((m) => ({ default: m.PromptImport })),
+);
+const Onboarding = lazy(() =>
+  import('../shell/Onboarding').then((m) => ({ default: m.Onboarding })),
+);
+
+function LazyMount({ active, children }: { active: boolean; children: () => ReactNode }) {
+  const mounted = useRef(active);
+  if (active) mounted.current = true;
+  if (!mounted.current) return null;
+  return <Suspense fallback={null}>{children()}</Suspense>;
+}
 import type { useAppActions } from './actions';
 import type { useWorkbenchAnnotations } from './annotations';
 import type { useFolderImport } from './folderImport';
@@ -550,61 +568,71 @@ export function renderApp({
         <Activity mode={pageShown('materials')}>
           <PageScope page={page} name="materials">
             <div className={pageClass('materials')} data-enter="fade">
-              <MaterialsPage
-                target={materialTarget}
-                onShowImage={(id) => {
-                  selectGalleryCollection('');
-                  setGalleryView('all');
-                  setGalleryFilters(DEFAULT_GALLERY_FILTERS);
-                  setPreviewProjectId(id);
-                  setPage('gallery');
-                }}
-              />
+              <LazyMount active={pageShown('materials') === 'visible'}>
+                {() => (
+                  <MaterialsPage
+                    target={materialTarget}
+                    onShowImage={(id) => {
+                      selectGalleryCollection('');
+                      setGalleryView('all');
+                      setGalleryFilters(DEFAULT_GALLERY_FILTERS);
+                      setPreviewProjectId(id);
+                      setPage('gallery');
+                    }}
+                  />
+                )}
+              </LazyMount>
             </div>
           </PageScope>
         </Activity>
         <Activity mode={pageShown('settings')}>
           <PageScope page={page} name="settings">
             <div className={pageClass('settings')} data-enter="fade">
-              <SettingsPage
-                onAccountSaved={() => setPage('workbench')}
-                menuDestination={menuDestination}
-                onFindTag={(tag) => {
-                  selectGalleryCollection('');
-                  setGalleryFilters({ ...DEFAULT_GALLERY_FILTERS, query: tag });
-                  setPage('gallery');
-                }}
-                onEmptyTrash={emptyTrash}
-                onGo={goTo}
-                onInstallUpdate={installDownloadedUpdate}
-                onLibraryChange={async () => {
-                  const [images, trash] = await Promise.all([
-                    reloadLibrary('all'),
-                    reloadLibrary('trash'),
-                  ]);
-                  const paths = new Map([...images, ...trash].map((image) => [image.id, image]));
-                  setWorkbenchSession((session) => ({
-                    ...session,
-                    tabs: session.tabs.map((tab) => {
-                      const image =
-                        tab.source.type === 'library' && paths.get(tab.source.projectId!);
-                      if (!image) return tab;
-                      const update = (project: ImageProject | null) =>
-                        project && {
-                          ...project,
-                          image_path: image.image_path,
-                          thumbnail_path: image.thumbnail_path,
-                        };
-                      return {
-                        ...tab,
-                        source: { ...tab.source, path: image.image_path },
-                        project: update(tab.project),
-                        originalProject: update(tab.originalProject),
-                      };
-                    }),
-                  }));
-                }}
-              />
+              <LazyMount active={pageShown('settings') === 'visible'}>
+                {() => (
+                  <SettingsPage
+                    onAccountSaved={() => setPage('workbench')}
+                    menuDestination={menuDestination}
+                    onFindTag={(tag) => {
+                      selectGalleryCollection('');
+                      setGalleryFilters({ ...DEFAULT_GALLERY_FILTERS, query: tag });
+                      setPage('gallery');
+                    }}
+                    onEmptyTrash={emptyTrash}
+                    onGo={goTo}
+                    onInstallUpdate={installDownloadedUpdate}
+                    onLibraryChange={async () => {
+                      const [images, trash] = await Promise.all([
+                        reloadLibrary('all'),
+                        reloadLibrary('trash'),
+                      ]);
+                      const paths = new Map(
+                        [...images, ...trash].map((image) => [image.id, image]),
+                      );
+                      setWorkbenchSession((session) => ({
+                        ...session,
+                        tabs: session.tabs.map((tab) => {
+                          const image =
+                            tab.source.type === 'library' && paths.get(tab.source.projectId!);
+                          if (!image) return tab;
+                          const update = (project: ImageProject | null) =>
+                            project && {
+                              ...project,
+                              image_path: image.image_path,
+                              thumbnail_path: image.thumbnail_path,
+                            };
+                          return {
+                            ...tab,
+                            source: { ...tab.source, path: image.image_path },
+                            project: update(tab.project),
+                            originalProject: update(tab.originalProject),
+                          };
+                        }),
+                      }));
+                    }}
+                  />
+                )}
+              </LazyMount>
             </div>
           </PageScope>
         </Activity>
@@ -620,39 +648,53 @@ export function renderApp({
           target={page}
         />
       )}
-      <PromptImport request={promptImport} onClose={closePromptImport} />
-      <ZipImport
-        importSession={archiveImport}
-        key={archiveImport?.sessionId || 'archive-import'}
-        onCancel={cancelArchiveImport}
-        onImport={commitArchiveImport}
-      />
-      <FolderImport
-        scan={folder.folderScan}
-        onCancel={folder.cancelFolderImport}
-        onImport={(ids, skip) => void folder.commitFolderImport(ids, skip)}
-      />
+      <LazyMount active={Boolean(promptImport)}>
+        {() => <PromptImport request={promptImport} onClose={closePromptImport} />}
+      </LazyMount>
+      <LazyMount active={Boolean(archiveImport)}>
+        {() => (
+          <ZipImport
+            importSession={archiveImport}
+            key={archiveImport?.sessionId || 'archive-import'}
+            onCancel={cancelArchiveImport}
+            onImport={commitArchiveImport}
+          />
+        )}
+      </LazyMount>
+      <LazyMount active={Boolean(folder.folderScan)}>
+        {() => (
+          <FolderImport
+            scan={folder.folderScan}
+            onCancel={folder.cancelFolderImport}
+            onImport={(ids, skip) => void folder.commitFolderImport(ids, skip)}
+          />
+        )}
+      </LazyMount>
 
       <CloseAsk />
 
-      <Onboarding
-        open={onboarding}
-        onClose={finishOnboarding}
-        onAction={(action) => {
-          if (action === 'recover') void openWorkbenchPath();
-          else if (action === 'folder') void folder.importFolder();
-          else
-            goTo(
-              {
-                tidy: 'settings:tags',
-                token: 'settings:novelai',
-                fix: 'workbench',
-                agent: 'settings:agent',
-                help: 'settings:help',
-              }[action],
-            );
-        }}
-      />
+      <LazyMount active={onboarding}>
+        {() => (
+          <Onboarding
+            open={onboarding}
+            onClose={finishOnboarding}
+            onAction={(action) => {
+              if (action === 'recover') void openWorkbenchPath();
+              else if (action === 'folder') void folder.importFolder();
+              else
+                goTo(
+                  {
+                    tidy: 'settings:tags',
+                    token: 'settings:novelai',
+                    fix: 'workbench',
+                    agent: 'settings:agent',
+                    help: 'settings:help',
+                  }[action],
+                );
+            }}
+          />
+        )}
+      </LazyMount>
       <Spotlight />
       <NewsCard
         news={news}

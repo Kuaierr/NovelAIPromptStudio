@@ -6,7 +6,7 @@ import { WorkbenchImage } from './Image';
 import { GenerationBar, GenerationSetup } from './GenerationBar';
 import { Versions } from './Versions';
 import { ParamsPane, PromptTabs, RefsPane, useBaseProject, type PromptTab } from './Params';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { activeWorkbenchTab } from '../lib/workbenchSession.js';
 import { WORKBENCH_SOURCE_PANEL_WIDTH_KEY } from '../lib/panelLayout.js';
 import { EmptyMark, Icon } from '../kit/controls';
@@ -45,7 +45,7 @@ export interface WorkbenchPageProps
   focusTagId?: string | null;
 }
 export default function WorkbenchPage(p: WorkbenchPageProps) {
-  const generation = useGeneration();
+  const hasToken = useGenerationSelector((s) => s.settings.hasToken);
   const [proposal, setProposal] = useState(false);
   const tab = activeWorkbenchTab(p.session);
   // 提示词栏的页签：每个标签页记住自己停在哪一页；从舞台的 Vibe 小块点过来时切到"参考"并高亮那一行
@@ -63,7 +63,7 @@ export default function WorkbenchPage(p: WorkbenchPageProps) {
     window.addEventListener('workbench-show-pane', show);
     return () => window.removeEventListener('workbench-show-pane', show);
   }, [tabId]);
-  const base = useBaseProject(tab || null, generation.settings.hasToken);
+  const base = useBaseProject(tab || null, hasToken);
   const prompt = useRef<HTMLDivElement>(null);
   const rz = useResizable(prompt, {
     key: 'prompt',
@@ -74,7 +74,7 @@ export default function WorkbenchPage(p: WorkbenchPageProps) {
         ms('--prompt-w'),
         // 按版本栏现在的宽度和舞台的最窄宽度算，拖宽提示词栏不会把舞台挤没
         innerWidth -
-          (generation.settings.hasToken ? ms('--versions-w-live') || ms('--versions-w') : 0) -
+          (hasToken ? ms('--versions-w-live') || ms('--versions-w') : 0) -
           ms('--stage-min-w'),
       ),
     def: () => ms('--prompt-w'),
@@ -143,7 +143,7 @@ export default function WorkbenchPage(p: WorkbenchPageProps) {
             : null
       }
       footer={
-        generation.settings.hasToken ? (
+        hasToken ? (
           <GenerationBar tab={tab} before={p.beforeGeneration} proposal={proposal} />
         ) : (
           <GenerationSetup onConfigure={p.onConfigureGeneration} />
@@ -196,7 +196,7 @@ export default function WorkbenchPage(p: WorkbenchPageProps) {
     );
   return (
     <div className="body wb-body" data-project-id={tab.source.projectId || tab.project?.id}>
-      {generation.settings.hasToken && <Versions tab={tab} before={p.beforeGeneration} />}
+      {hasToken && <Versions tab={tab} before={p.beforeGeneration} />}
       <WorkbenchImage
         tab={tab}
         dir={dir}

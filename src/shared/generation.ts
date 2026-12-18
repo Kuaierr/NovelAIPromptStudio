@@ -81,6 +81,11 @@ export interface VersionImage {
   seed: string;
   deleted: boolean;
   createdAt: string;
+  imagePath?: string;
+  thumbnailPath?: string;
+  width?: number;
+  height?: number;
+  nsfw?: import('./types').NsfwState;
 }
 export type EnhanceScale = 1 | 1.5 | 2 | 'max';
 export type DirectorTool =

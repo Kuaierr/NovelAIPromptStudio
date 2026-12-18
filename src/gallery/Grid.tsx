@@ -131,7 +131,10 @@ export function Grid({
     el.addEventListener('wheel', on, { passive: false });
     return () => el.removeEventListener('wheel', on);
   }, [rowHeight, onRowHeight]);
+  const scrollRaf = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(scrollRaf.current), []);
   useLayoutEffect(() => {
+    cancelAnimationFrame(scrollRaf.current);
     if (scroll.current) scroll.current.scrollTop = 0;
     setVp((v) => ({ ...v, top: 0 }));
   }, [p.contentKey]);
@@ -161,7 +164,10 @@ export function Grid({
       tabIndex={-1}
       onScroll={(e) => {
         const top = e.currentTarget.scrollTop;
-        setVp((v) => ({ ...v, top }));
+        cancelAnimationFrame(scrollRaf.current);
+        scrollRaf.current = requestAnimationFrame(() => {
+          setVp((v) => (v.top === top ? v : { ...v, top }));
+        });
       }}
     >
       <div className="swap lswap">
@@ -263,6 +269,7 @@ function Cards({
     [groups, p.previewGroup?.id],
   );
   const picking = p.selectedGroupIds.length > 0;
+  const selectedSet = useMemo(() => new Set(p.selectedGroupIds), [p.selectedGroupIds]);
   const reveal = (i: number, focus = false) => {
     const el = scroll.current,
       row = rows.find((r) => i >= r.start && i < r.start + r.widths.length);
@@ -392,10 +399,21 @@ function Cards({
       sc?.removeEventListener('scroll', onScroll);
     };
   });
-  // 画出看得见的几行（上下各多画一行）
-  const visible = rows.filter(
-    (r) => r.top + r.height >= vp.top - rowHeight && r.top <= vp.top + vp.height + rowHeight,
-  );
+  // 画出看得见的几行（上下各多画一行），二分查找 O(log N)
+  const visible = useMemo(() => {
+    const minBottom = vp.top - rowHeight;
+    const maxTop = vp.top + vp.height + rowHeight;
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (rows[mid].top + rows[mid].height < minBottom) lo = mid + 1;
+      else hi = mid;
+    }
+    const out: LibraryRow[] = [];
+    for (let i = lo; i < rows.length && rows[i].top <= maxTop; i++) out.push(rows[i]);
+    return out;
+  }, [rows, vp.top, vp.height, rowHeight]);
   const slotState = useRef<VisibleSlots>({ next: 0, slots: [] });
   const recycledNodes = useRef<HTMLElement[]>([]);
   const visibleIds = visible.flatMap((row) => row.widths.map((_, o) => groups[row.start + o].id));
@@ -414,7 +432,7 @@ function Cards({
       recycledNodes.current = [];
     }
   }, [slots]);
-  const slotById = new Map(slots.slots.map((entry) => [entry.id, entry]));
+  const slotById = useMemo(() => new Map(slots.slots.map((entry) => [entry.id, entry])), [slots]);
   return (
     <div
       ref={grid}
@@ -507,7 +525,7 @@ function Cards({
           const fit = sc && Math.abs(cardRatio(shown) / cardRatio(main) - 1) > 0.15;
           const work = isWork(g);
           const originOnly = work && n === 1 && isGroupOrigin(g, g.members[0]);
-          const picked = p.selectedGroupIds.includes(g.id);
+          const picked = selectedSet.has(g.id);
           const on = g.id === p.previewGroup?.id && !picking;
           const genNote =
             generated && shown.version_number

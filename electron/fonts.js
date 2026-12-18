@@ -16,6 +16,32 @@ export function normalizeSystemFonts(fonts = []) {
   );
 }
 
+const LEGACY_SYSTEM_FONTS = new Set(['geist', 'geist mono', 'harmonyos sans sc']);
+let cachedDefaultFonts = null;
+let pendingDefaultFonts = null;
+
+export function needsSystemFontCheck(appearance = {}) {
+  return ['sansFont', 'monoFont', 'proseFont'].some((key) =>
+    LEGACY_SYSTEM_FONTS.has(
+      String(appearance?.[key] || '')
+        .trim()
+        .toLowerCase(),
+    ),
+  );
+}
+
 export async function listSystemFonts(reader = getFonts2) {
-  return normalizeSystemFonts(await reader({ disableQuoting: true }));
+  if (reader !== getFonts2) return normalizeSystemFonts(await reader({ disableQuoting: true }));
+  if (cachedDefaultFonts) return cachedDefaultFonts;
+  if (!pendingDefaultFonts) {
+    pendingDefaultFonts = Promise.resolve(reader({ disableQuoting: true }))
+      .then((fonts) => {
+        cachedDefaultFonts = normalizeSystemFonts(fonts);
+        return cachedDefaultFonts;
+      })
+      .finally(() => {
+        pendingDefaultFonts = null;
+      });
+  }
+  return pendingDefaultFonts;
 }

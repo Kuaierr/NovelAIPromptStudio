@@ -24,9 +24,11 @@ export function TipLayer() {
       target: Element | null = null,
       down = false;
     const collapsed = (n: Element) => {
-      const b = n.closest('.btn[aria-label]'),
-        l = b?.querySelector(':scope > .lbl');
-      return l && getComputedStyle(l).display === 'none' ? b : null;
+      const b = n.closest('.btn[aria-label]');
+      if (!b || b === target) return b === target ? b : null;
+      const l = b.querySelector(':scope > .lbl') as HTMLElement | null;
+      if (!l) return null;
+      return l.offsetParent === null && getComputedStyle(l).display === 'none' ? b : null;
     };
     const tipOf = (node: EventTarget | null) => {
       if (!(node instanceof Element)) return null;

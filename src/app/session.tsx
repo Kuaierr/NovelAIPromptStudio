@@ -1,4 +1,3 @@
-import { ClipboardPaste, Copy, Redo2, Scissors, Undo2 } from 'lucide-react';
 import { useEffect } from 'react';
 import { workbenchErrorMessage } from '../lib/workbenchConnection';
 import { invokeResult, invokeUI, onProgress } from '../lib/commands';
@@ -270,24 +269,22 @@ export function useSessionEffects({
       );
       openContextMenu(event, [
         ...(top.length ? [...top, { key: 'top-divider', type: 'divider' as const }] : []),
-        { key: 'undo', label: '撤销', icon: Undo2, onClick: () => invoke('undo') },
-        { key: 'redo', label: '重做', icon: Redo2, onClick: () => invoke('redo') },
+        { key: 'undo', label: '撤销', onClick: () => invoke('undo') },
+        { key: 'redo', label: '重做', onClick: () => invoke('redo') },
         { key: 'edit-divider', type: 'divider' },
         {
           key: 'cut',
           label: '剪切',
-          icon: Scissors,
           disabled: !selection.hasSelection,
           onClick: () => invoke('cut'),
         },
         {
           key: 'copy',
           label: '复制',
-          icon: Copy,
           disabled: !selection.hasSelection,
           onClick: () => invoke('copy'),
         },
-        { key: 'paste', label: '粘贴', icon: ClipboardPaste, onClick: () => invoke('paste') },
+        { key: 'paste', label: '粘贴', onClick: () => invoke('paste') },
         { key: 'selection-divider', type: 'divider' },
         { key: 'select-all', label: '全选', onClick: () => invoke('select-all') },
         ...(extra.length ? [{ key: 'extra-divider', type: 'divider' as const }, ...extra] : []),

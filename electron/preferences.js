@@ -106,11 +106,22 @@ export function openPreferences(dataDirectory, safeStorage, options = {}) {
     options.defaultAssetsDirectory || path.join(dataDirectory, '..', 'assets'),
   );
 
-  const read = () => {
+  let cachedFile = null;
+  const readCached = () => {
+    let stat;
+    try {
+      stat = fs.statSync(filePath, { bigint: true });
+    } catch {
+      cachedFile = null;
+      return {};
+    }
+    const sig = `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
+    if (cachedFile && cachedFile.sig === sig) return cachedFile.data;
     let stored;
     try {
       stored = JSON.parse(fs.readFileSync(filePath, 'utf8'));
     } catch {
+      cachedFile = null;
       return {};
     }
     if (stored.relayBaseUrl || stored.relayKeyEncrypted || stored.relayModels) {
@@ -129,14 +140,26 @@ export function openPreferences(dataDirectory, safeStorage, options = {}) {
       delete stored.relayKeyEncrypted;
       delete stored.relayModels;
       write(stored);
+      return cachedFile?.data || stored;
     }
+    cachedFile = { sig, data: stored };
     return stored;
   };
+  const read = () => structuredClone(readCached());
 
   const write = (preferences) => {
     const temporaryPath = `${filePath}.tmp`;
     fs.writeFileSync(temporaryPath, JSON.stringify(preferences, null, 2));
     fs.renameSync(temporaryPath, filePath);
+    try {
+      const stat = fs.statSync(filePath, { bigint: true });
+      cachedFile = {
+        sig: `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`,
+        data: structuredClone(preferences),
+      };
+    } catch {
+      cachedFile = null;
+    }
   };
 
   function secretEntry(key, encrypted, json = false) {
@@ -589,40 +612,45 @@ export function openPreferences(dataDirectory, safeStorage, options = {}) {
       if (!['official', 'relay'].includes(connection)) throw new Error('连接方式无效');
       write({ ...read(), generationConnection: connection });
     },
-    generationSettings: () => ({
-      blankModel: 'last',
-      connection: read().generationConnection || 'official',
-      officialToken: !!read().novelAITokenEncrypted,
-      relay: {
-        baseUrl: relayRecord().baseUrl || '',
-        hasKey: !!relayRecord().keyEncrypted,
-        models: relayRecord().models ?? null,
-        slot: relaySlot(),
-        slots: Object.entries(read().relaySlots || {}).map(([id, record]) => ({
-          id,
-          baseUrl: record.baseUrl,
-          custom: isCustom(id),
-          name: isCustom(id) ? record.name || '' : '',
+    generationSettings: () => {
+      const stored = readCached();
+      const slot = stored.relaySlot || 'custom';
+      const slotsObj = stored.relaySlots || {};
+      const record = slotsObj[slot] || {};
+      const connection = stored.generationConnection || 'official';
+      return {
+        blankModel: 'last',
+        connection,
+        officialToken: !!stored.novelAITokenEncrypted,
+        relay: {
+          baseUrl: record.baseUrl || '',
           hasKey: !!record.keyEncrypted,
-          readable: secretEntry(`relay:${id}`, record.keyEncrypted).readable,
-        })),
-        lastQuota: lastQuotas.get(relaySlot()) ?? null,
-      },
-      dailyImageLimit: 200,
-      hasToken: !!(read().generationConnection === 'relay'
-        ? relayRecord().keyEncrypted
-        : read().novelAITokenEncrypted),
-      continuous: false,
-      agentMode: 'confirm',
-      agentQueueControl: false,
-      limitEnabled: false,
-      dailyLimit: 100,
-      ...(read().generation || {}),
-      secretStore: secretStatus(),
-      officialTokenReadable: secretEntry('novelAITokenEncrypted', read().novelAITokenEncrypted)
-        .readable,
-      relayKeyReadable: secretEntry(`relay:${relaySlot()}`, relayRecord().keyEncrypted).readable,
-    }),
+          models: record.models ?? null,
+          slot,
+          slots: Object.entries(slotsObj).map(([id, item]) => ({
+            id,
+            baseUrl: item.baseUrl,
+            custom: isCustom(id),
+            name: isCustom(id) ? item.name || '' : '',
+            hasKey: !!item.keyEncrypted,
+            readable: secretEntry(`relay:${id}`, item.keyEncrypted).readable,
+          })),
+          lastQuota: lastQuotas.get(slot) ?? null,
+        },
+        dailyImageLimit: 200,
+        hasToken: !!(connection === 'relay' ? record.keyEncrypted : stored.novelAITokenEncrypted),
+        continuous: false,
+        agentMode: 'confirm',
+        agentQueueControl: false,
+        limitEnabled: false,
+        dailyLimit: 100,
+        ...(stored.generation || {}),
+        secretStore: secretStatus(stored),
+        officialTokenReadable: secretEntry('novelAITokenEncrypted', stored.novelAITokenEncrypted)
+          .readable,
+        relayKeyReadable: secretEntry(`relay:${slot}`, record.keyEncrypted).readable,
+      };
+    },
     saveGenerationSettings: (next) => {
       if (
         next.dailyImageLimit !== undefined &&

@@ -266,18 +266,38 @@ async function initializeDatabase(
         throw error;
       }
     };
+  const MAX_STATEMENT_CACHE = 256;
+  const writeStatementCache = new Map();
+  const readStatementCache = new Map();
+  const cachedStatement = (cache, sql, readBigInts = false) => {
+    if (sql.length > 600) {
+      const statement = connection.prepare(sql);
+      if (readBigInts) statement.setReadBigInts(true);
+      return statement;
+    }
+    let statement = cache.get(sql);
+    if (!statement) {
+      statement = connection.prepare(sql);
+      if (readBigInts) statement.setReadBigInts(true);
+      if (cache.size >= MAX_STATEMENT_CACHE) cache.delete(cache.keys().next().value);
+      cache.set(sql, statement);
+    }
+    return statement;
+  };
   const database = {
     prepare: (sql) => connection.prepare(sql),
     run(sql, params) {
       if (sql === 'BEGIN') return begin();
       if (sql === 'COMMIT') return commit();
       if (sql === 'ROLLBACK') return rollback();
-      if (params) return connection.prepare(sql).run(params);
+      if (params) return cachedStatement(writeStatementCache, sql).run(params);
       connection.exec(sql);
     },
   };
   const close = () => {
     if (closed) return;
+    writeStatementCache.clear();
+    readStatementCache.clear();
     // PERSIST is connection-local. Remove its inactive journal at orderly shutdown,
     // leaving the same standalone database that older versions and backups read.
     if (process.platform === 'win32') connection.exec('PRAGMA journal_mode=DELETE');
@@ -287,7 +307,7 @@ async function initializeDatabase(
   // Reuse the rollback journal on Windows instead of deleting/recreating it for
   // every commit. Keep durable syncs and rollback recovery; do not introduce WAL.
   connection.exec(
-    `PRAGMA journal_mode=${process.platform === 'win32' ? 'PERSIST' : 'DELETE'}; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON; PRAGMA foreign_keys=OFF`,
+    `PRAGMA journal_mode=${process.platform === 'win32' ? 'PERSIST' : 'DELETE'}; PRAGMA synchronous=EXTRA; PRAGMA fullfsync=ON; PRAGMA foreign_keys=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32768`,
   );
   migrateGenerationVersions(connection, filePath);
   migrateMaterials(connection, filePath);
@@ -433,18 +453,21 @@ async function initializeDatabase(
 
   // Writes commit before their public API returns. Kept for existing callers.
   const persist = () => {};
-  const readQuery = (statement, params = {}) => {
-    // Preserve the previous Number-valued API even for legacy 64-bit integers;
-    // the native default would throw when an integer exceeds Number's safe range.
-    statement.setReadBigInts(true);
-    return statement.all(params).map((row) => {
+  const convertRows = (rows) =>
+    rows.map((row) => {
       const result = { ...row };
       for (const key of Object.keys(result))
         if (typeof result[key] === 'bigint') result[key] = Number(result[key]);
       return result;
     });
+  const readQuery = (statement, params = {}) => {
+    // Preserve the previous Number-valued API even for legacy 64-bit integers;
+    // the native default would throw when an integer exceeds Number's safe range.
+    statement.setReadBigInts(true);
+    return convertRows(statement.all(params));
   };
-  const query = (sql, params = {}) => readQuery(database.prepare(sql), params);
+  const query = (sql, params = {}) =>
+    convertRows(cachedStatement(readStatementCache, sql, true).all(params));
 
   const lookupTagDictionary = (tags = []) => {
     const found = new Map();
@@ -454,21 +477,13 @@ async function initializeDatabase(
       if (key && !requested.has(key)) requested.set(key, tag);
     }
     const keys = [...requested.keys()];
-    for (let offset = 0; offset < keys.length; offset += 400) {
-      const chunk = keys.slice(offset, offset + 400);
-      const params = {};
-      const placeholders = chunk.map((key, index) => {
-        const parameter = `$tag${index}`;
-        params[parameter] = key;
-        return parameter;
-      });
-      for (const row of query(
-        `SELECT * FROM tag_dictionary WHERE tag IN (${placeholders.join(', ')})`,
-        params,
-      )) {
-        const original = requested.get(row.tag) || row.display_tag || row.tag;
-        found.set(row.tag, { ...row, category: normalizeCategory(row.category, original) });
-      }
+    if (!keys.length) return found;
+    for (const row of query(
+      'SELECT * FROM tag_dictionary WHERE tag IN (SELECT value FROM json_each($tags))',
+      { $tags: JSON.stringify(keys) },
+    )) {
+      const original = requested.get(row.tag) || row.display_tag || row.tag;
+      found.set(row.tag, { ...row, category: normalizeCategory(row.category, original) });
     }
     return found;
   };
@@ -544,6 +559,27 @@ async function initializeDatabase(
       const hasTranslation = Boolean(current.has_translation || hasIncomingTranslation);
       const hasClassification = Boolean(current.has_classification || hasIncomingClassification);
       if (!hasTranslation && !hasClassification) continue;
+      const nextDisplayTag = String(current.display_tag || tag).trim();
+      const nextHasTranslation = hasTranslation ? 1 : 0;
+      const nextHasClassification = hasClassification ? 1 : 0;
+      const nextTranslationSource = replaceTranslation
+        ? incomingTranslationSource
+        : String(current.translation_source || '');
+      const nextCategorySource = replaceClassification
+        ? incomingCategorySource
+        : String(current.category_source || '');
+      if (
+        current.tag &&
+        String(current.display_tag || '') === nextDisplayTag &&
+        String(current.translation || '') === translation &&
+        String(current.category || '') === category &&
+        Number(current.has_translation || 0) === nextHasTranslation &&
+        Number(current.has_classification || 0) === nextHasClassification &&
+        String(current.translation_source || '') === nextTranslationSource &&
+        String(current.category_source || '') === nextCategorySource
+      ) {
+        continue;
+      }
       database.run(
         `INSERT INTO tag_dictionary (tag, display_tag, translation, category, has_translation, has_classification, translation_source, category_source, updated_at)
          VALUES ($tag, $display_tag, $translation, $category, $has_translation, $has_classification, $translation_source, $category_source, $updated_at)
@@ -553,17 +589,13 @@ async function initializeDatabase(
           category_source = excluded.category_source, updated_at = excluded.updated_at`,
         {
           $tag: key,
-          $display_tag: String(current.display_tag || tag).trim(),
+          $display_tag: nextDisplayTag,
           $translation: translation,
           $category: category,
-          $has_translation: hasTranslation ? 1 : 0,
-          $has_classification: hasClassification ? 1 : 0,
-          $translation_source: replaceTranslation
-            ? incomingTranslationSource
-            : String(current.translation_source || ''),
-          $category_source: replaceClassification
-            ? incomingCategorySource
-            : String(current.category_source || ''),
+          $has_translation: nextHasTranslation,
+          $has_classification: nextHasClassification,
+          $translation_source: nextTranslationSource,
+          $category_source: nextCategorySource,
           $updated_at: updatedAt,
         },
       );
@@ -757,7 +789,10 @@ async function initializeDatabase(
   };
 
   const imageTagKeys = new WeakMap();
+  let tagCountsCache = null;
   const tagImageCounts = async () => {
+    const stamp = `${tagCountsClock.get().value}:${dictionaryClock.get().value}:${externalClock.get().data_version}`;
+    if (tagCountsCache && tagCountsCache.stamp === stamp) return tagCountsCache.counts;
     const counts = new Map();
     for (const card of await loadLibraryCards('all')) {
       let keys = imageTagKeys.get(card.filter_tags);
@@ -767,6 +802,8 @@ async function initializeDatabase(
       }
       for (const key of keys) if (key) counts.set(key, (counts.get(key) || 0) + 1);
     }
+    const postStamp = `${tagCountsClock.get().value}:${dictionaryClock.get().value}:${externalClock.get().data_version}`;
+    if (postStamp === stamp) tagCountsCache = { stamp, counts };
     return counts;
   };
 
@@ -1086,13 +1123,21 @@ async function initializeDatabase(
     entry.revision = cardDictionaryRevision;
   };
   connection.exec(
-    'CREATE TEMP TABLE dictionary_clock(value INTEGER); INSERT INTO dictionary_clock VALUES(0)',
+    'CREATE TEMP TABLE dictionary_clock(value INTEGER); INSERT INTO dictionary_clock VALUES(0); CREATE TEMP TABLE tag_counts_clock(value INTEGER); INSERT INTO tag_counts_clock VALUES(0)',
   );
-  for (const event of ['INSERT', 'UPDATE', 'DELETE'])
+  for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
     connection.exec(
       `CREATE TEMP TRIGGER clock_dict_${event} AFTER ${event} ON main.tag_dictionary BEGIN UPDATE dictionary_clock SET value=value+1; END`,
     );
+    connection.exec(
+      `CREATE TEMP TRIGGER clock_counts_projects_${event} AFTER ${event} ON main.projects BEGIN UPDATE tag_counts_clock SET value=value+1; END`,
+    );
+    connection.exec(
+      `CREATE TEMP TRIGGER clock_counts_meta_${event} AFTER ${event} ON main.generation_metadata BEGIN UPDATE tag_counts_clock SET value=value+1; END`,
+    );
+  }
   const dictionaryClock = connection.prepare('SELECT value FROM dictionary_clock');
+  const tagCountsClock = connection.prepare('SELECT value FROM tag_counts_clock');
   const externalClock = connection.prepare('PRAGMA data_version');
   let lastDictionaryClock;
   const syncCardDictionary = () => {
@@ -1743,77 +1788,139 @@ async function initializeDatabase(
     }
   };
 
-  const insertProject = (project) => {
-    database.run('BEGIN');
-    try {
-      const groupingFingerprints = galleryProjectGroupingFingerprints(project);
+  const insertProjectCore = (project, { hydrateFromDb = true } = {}) => {
+    const now = new Date().toISOString();
+    const groupingFingerprints = galleryProjectGroupingFingerprints(project);
+    const createdAt = String(project.created_at || now);
+    const updatedAt = String(project.updated_at || project.created_at || now);
+    const metadata = project.metadata || {};
+    const vibeFingerprint = String(metadata.vibe_fingerprint || '');
+    const insertedProject = {
+      id: project.id,
+      name: String(project.name || 'Untitled'),
+      image_path: String(project.image_path || ''),
+      thumbnail_path: String(project.thumbnail_path || ''),
+      content_hash: String(project.content_hash || ''),
+      prompt_fingerprint: groupingFingerprints.promptFingerprint,
+      base_prompt_fingerprint: groupingFingerprints.basePromptFingerprint,
+      vibe_fingerprint: vibeFingerprint,
+      exact_group_fingerprint: groupingFingerprints.exactGroupFingerprint,
+      is_favorite: 0,
+      deleted_at: '',
+      created_at: createdAt,
+      updated_at: updatedAt,
+    };
+    database.run(
+      `INSERT INTO projects (id, name, image_path, thumbnail_path, content_hash, prompt_fingerprint, base_prompt_fingerprint, vibe_fingerprint, exact_group_fingerprint, is_favorite, deleted_at, created_at, updated_at)
+       VALUES ($id, $name, $image_path, $thumbnail_path, $content_hash, $prompt_fingerprint, $base_prompt_fingerprint, $vibe_fingerprint, $exact_group_fingerprint, 0, '', $created_at, $updated_at)`,
+      {
+        $id: insertedProject.id,
+        $name: insertedProject.name,
+        $image_path: insertedProject.image_path,
+        $thumbnail_path: insertedProject.thumbnail_path,
+        $content_hash: insertedProject.content_hash,
+        $prompt_fingerprint: insertedProject.prompt_fingerprint,
+        $base_prompt_fingerprint: insertedProject.base_prompt_fingerprint,
+        $vibe_fingerprint: insertedProject.vibe_fingerprint,
+        $exact_group_fingerprint: insertedProject.exact_group_fingerprint,
+        $created_at: insertedProject.created_at,
+        $updated_at: insertedProject.updated_at,
+      },
+    );
+    const insertedTags = [];
+    for (const [position, tag] of (project.tags || []).entries()) {
+      const row = {
+        id: tag.id,
+        project_id: project.id,
+        tag: String(tag.tag || ''),
+        translation: String(tag.translation || ''),
+        category: normalizeCategory(tag.category, tag.tag),
+        weight: Number(tag.weight ?? 1),
+        position,
+        note: '',
+        raw_segment: String(tag.raw_segment || ''),
+        syntax_issue: String(tag.syntax_issue || ''),
+        brace_depth: Math.trunc(Number(tag.brace_depth) || 0),
+        brace_group: String(tag.brace_group || ''),
+        brace_trailing_comma: tag.brace_trailing_comma ? 1 : 0,
+      };
+      insertedTags.push(row);
       database.run(
-        `INSERT INTO projects (id, name, image_path, thumbnail_path, content_hash, prompt_fingerprint, base_prompt_fingerprint, vibe_fingerprint, exact_group_fingerprint, is_favorite, deleted_at, created_at, updated_at)
-         VALUES ($id, $name, $image_path, $thumbnail_path, $content_hash, $prompt_fingerprint, $base_prompt_fingerprint, $vibe_fingerprint, $exact_group_fingerprint, 0, '', $created_at, $updated_at)`,
+        `INSERT INTO prompt_tags (id, project_id, tag, translation, category, weight, position, note, raw_segment, syntax_issue, brace_depth, brace_group, brace_trailing_comma)
+         VALUES ($id, $project_id, $tag, $translation, $category, $weight, $position, '', $raw_segment, $syntax_issue, $brace_depth, $brace_group, $brace_trailing_comma)`,
         {
-          $id: project.id,
-          $name: String(project.name || 'Untitled'),
-          $image_path: String(project.image_path || ''),
-          $thumbnail_path: String(project.thumbnail_path || ''),
-          $content_hash: String(project.content_hash || ''),
-          $prompt_fingerprint: groupingFingerprints.promptFingerprint,
-          $base_prompt_fingerprint: groupingFingerprints.basePromptFingerprint,
-          $vibe_fingerprint: String(project.metadata?.vibe_fingerprint || ''),
-          $exact_group_fingerprint: groupingFingerprints.exactGroupFingerprint,
-          $created_at: String(project.created_at || new Date().toISOString()),
-          $updated_at: String(project.updated_at || project.created_at || new Date().toISOString()),
+          $id: row.id,
+          $project_id: row.project_id,
+          $tag: row.tag,
+          $translation: row.translation,
+          $category: row.category,
+          $weight: row.weight,
+          $position: row.position,
+          $raw_segment: row.raw_segment,
+          $syntax_issue: row.syntax_issue,
+          $brace_depth: row.brace_depth,
+          $brace_group: row.brace_group,
+          $brace_trailing_comma: row.brace_trailing_comma,
         },
       );
-      for (const [position, tag] of (project.tags || []).entries()) {
-        database.run(
-          `INSERT INTO prompt_tags (id, project_id, tag, translation, category, weight, position, note, raw_segment, syntax_issue, brace_depth, brace_group, brace_trailing_comma)
-           VALUES ($id, $project_id, $tag, $translation, $category, $weight, $position, '', $raw_segment, $syntax_issue, $brace_depth, $brace_group, $brace_trailing_comma)`,
-          {
-            $id: tag.id,
-            $project_id: project.id,
-            $tag: String(tag.tag || ''),
-            $translation: String(tag.translation || ''),
-            $category: normalizeCategory(tag.category, tag.tag),
-            $weight: Number(tag.weight ?? 1),
-            $position: position,
-            $raw_segment: String(tag.raw_segment || ''),
-            $syntax_issue: String(tag.syntax_issue || ''),
-            $brace_depth: Math.trunc(Number(tag.brace_depth) || 0),
-            $brace_group: String(tag.brace_group || ''),
-            $brace_trailing_comma: tag.brace_trailing_comma ? 1 : 0,
-          },
-        );
-      }
-      const metadata = project.metadata || {};
-      database.run(
-        `INSERT INTO generation_metadata (project_id, prompt_raw, negative_prompt, prompt_structure_json, model, seed, steps, sampler, guidance, width, height, generation_mode, extra_json)
-         VALUES ($project_id, $prompt_raw, $negative_prompt, $prompt_structure_json, $model, $seed, $steps, $sampler, $guidance, $width, $height, $generation_mode, $extra_json)`,
-        {
-          $project_id: project.id,
-          $prompt_raw: String(metadata.prompt_raw || ''),
-          $negative_prompt: String(metadata.negative_prompt || ''),
-          $prompt_structure_json: JSON.stringify(project.prompt_structure || {}),
-          $model: String(metadata.model || ''),
-          $seed: String(metadata.seed || ''),
-          $steps: Number.isFinite(Number(metadata.steps)) ? Number(metadata.steps) : null,
-          $sampler: String(metadata.sampler || ''),
-          $guidance: Number.isFinite(Number(metadata.guidance)) ? Number(metadata.guidance) : null,
-          $width: Math.max(0, Math.round(Number(metadata.width || 0))),
-          $height: Math.max(0, Math.round(Number(metadata.height || 0))),
-          $generation_mode: String(metadata.generation_mode || 'unknown'),
-          $extra_json: String(metadata.extra_json || '{}'),
-        },
-      );
-      confirmFingerprint(project.id);
-      upsertTagDictionary(projectTags(project));
-      database.run('COMMIT');
-      persist();
-      return loadProject(project.id);
-    } catch (error) {
-      database.run('ROLLBACK');
-      throw error;
     }
+    const promptStructure = project.prompt_structure || {};
+    const promptStructureJson = JSON.stringify(promptStructure);
+    const insertedMetadata = {
+      project_id: project.id,
+      prompt_raw: String(metadata.prompt_raw || ''),
+      negative_prompt: String(metadata.negative_prompt || ''),
+      prompt_structure_json: promptStructureJson,
+      model: String(metadata.model || ''),
+      seed: String(metadata.seed || ''),
+      steps: Number.isFinite(Number(metadata.steps)) ? Number(metadata.steps) : null,
+      sampler: String(metadata.sampler || ''),
+      guidance: Number.isFinite(Number(metadata.guidance)) ? Number(metadata.guidance) : null,
+      width: Math.max(0, Math.round(Number(metadata.width || 0))),
+      height: Math.max(0, Math.round(Number(metadata.height || 0))),
+      generation_mode: String(metadata.generation_mode || 'unknown'),
+      extra_json: String(metadata.extra_json || '{}'),
+    };
+    database.run(
+      `INSERT INTO generation_metadata (project_id, prompt_raw, negative_prompt, prompt_structure_json, model, seed, steps, sampler, guidance, width, height, generation_mode, extra_json)
+       VALUES ($project_id, $prompt_raw, $negative_prompt, $prompt_structure_json, $model, $seed, $steps, $sampler, $guidance, $width, $height, $generation_mode, $extra_json)`,
+      {
+        $project_id: insertedMetadata.project_id,
+        $prompt_raw: insertedMetadata.prompt_raw,
+        $negative_prompt: insertedMetadata.negative_prompt,
+        $prompt_structure_json: insertedMetadata.prompt_structure_json,
+        $model: insertedMetadata.model,
+        $seed: insertedMetadata.seed,
+        $steps: insertedMetadata.steps,
+        $sampler: insertedMetadata.sampler,
+        $guidance: insertedMetadata.guidance,
+        $width: insertedMetadata.width,
+        $height: insertedMetadata.height,
+        $generation_mode: insertedMetadata.generation_mode,
+        $extra_json: insertedMetadata.extra_json,
+      },
+    );
+    confirmInsertedFingerprint(insertedProject, insertedMetadata, insertedTags, promptStructure);
+    upsertTagDictionary(projectTags(project));
+    persist();
+    if (hydrateFromDb) return loadProject(project.id);
+    const { nsfw, ...hydrated } = enrichProjectTags({
+      ...insertedProject,
+      tags: insertedTags,
+      metadata: insertedMetadata,
+      prompt_structure: promptStructure,
+    });
+    const naming = safeJson(insertedMetadata.extra_json).studio_naming || {};
+    return hydrateParameters({
+      ...hydrated,
+      work_refs: [],
+      original_filename: naming.original_filename || imageFileName(insertedProject),
+      has_custom_name: naming.has_custom_name === true,
+      group_cover_id: '',
+      nsfw,
+    });
   };
+  const insertProject = (project) => insertProjectCore(project, { hydrateFromDb: true });
 
   const findProjectByContentHash = (contentHash) =>
     query(
@@ -1974,6 +2081,7 @@ async function initializeDatabase(
     connection,
     (project) => hydrateParameters({ ...project, nsfw: nsfwStore.state(project) }),
     nsfwStore.revision,
+    nsfwStore,
   );
   const createProjectDeletion = () => {
     const purge = versionStore.createProjectPurge();
@@ -2198,13 +2306,47 @@ async function initializeDatabase(
     );
     return true;
   };
+  const stmtAppMetaGet = database.prepare('SELECT value FROM app_meta WHERE key=?');
+  const stmtAppMetaDel = database.prepare('DELETE FROM app_meta WHERE key=?');
   const confirmFingerprint = (id) => {
     if (
-      database.prepare('SELECT value FROM app_meta WHERE key=?').get(fingerprintVersionKey)
-        ?.value === fingerprintVersion &&
+      stmtAppMetaGet.get(fingerprintVersionKey)?.value === fingerprintVersion &&
       !updateFingerprint(id, true)
     )
-      database.prepare('DELETE FROM app_meta WHERE key=?').run(fingerprintDirtyPrefix + id);
+      stmtAppMetaDel.run(fingerprintDirtyPrefix + id);
+  };
+  const confirmInsertedFingerprint = (row, metadata, tags, structure) => {
+    if (stmtAppMetaGet.get(fingerprintVersionKey)?.value !== fingerprintVersion) return;
+    if (!structure || typeof structure !== 'object' || Array.isArray(structure)) {
+      confirmFingerprint(row.id);
+      return;
+    }
+    const raw = safeJson(metadata.extra_json);
+    const vibeFingerprint = fingerprintVibes(
+      extractEmbeddedVibes(raw.parsed || raw, metadata.model),
+    );
+    if (vibeFingerprint !== row.vibe_fingerprint) return;
+    const fingerprints = galleryProjectGroupingFingerprints({
+      ...row,
+      metadata,
+      tags,
+      prompt_structure: {
+        ...structure,
+        base_undesired_tags: structure.base_undesired_tags || [],
+        characters: (structure.characters || []).map((character) => ({
+          ...character,
+          prompt_tags: character.prompt_tags || [],
+          undesired_tags: character.undesired_tags || [],
+        })),
+      },
+      vibe_fingerprint: vibeFingerprint,
+    });
+    if (
+      fingerprints.promptFingerprint === row.prompt_fingerprint &&
+      fingerprints.basePromptFingerprint === row.base_prompt_fingerprint &&
+      fingerprints.exactGroupFingerprint === row.exact_group_fingerprint
+    )
+      stmtAppMetaDel.run(fingerprintDirtyPrefix + row.id);
   };
   const consumeFingerprint = (id) => {
     const changed = updateFingerprint(id);
@@ -2430,19 +2572,24 @@ async function initializeDatabase(
         $value: JSON.stringify({ prompt_structure: normalized }),
       });
       if (projectId) {
-        const project = loadProject(projectId);
-        if (invalidStructures.has(projectId)) throw Error('提示词结构损坏，已保留原始记录');
-        if (project)
+        const meta = query(
+          'SELECT prompt_structure_json FROM generation_metadata WHERE project_id = $id',
+          { $id: projectId },
+        )[0];
+        if (meta) {
+          const existingStructure = readStructure(projectId, meta.prompt_structure_json);
+          if (invalidStructures.has(projectId)) throw Error('提示词结构损坏，已保留原始记录');
           database.run(
             'UPDATE generation_metadata SET prompt_structure_json = $structure WHERE project_id = $id',
             {
               $id: projectId,
               $structure: JSON.stringify({
-                ...project.prompt_structure,
+                ...(existingStructure || {}),
                 block_annotations: normalized.block_annotations || {},
               }),
             },
           );
+        }
       }
       persist();
     }),
@@ -2493,7 +2640,7 @@ async function initializeDatabase(
     insertProjects: atomic((projects) =>
       projects.map((project) => {
         try {
-          return { project: atomic(insertProject)(project) };
+          return { project: atomic(insertProjectCore)(project, { hydrateFromDb: false }) };
         } catch (error) {
           return { error: error instanceof Error ? error.message : String(error) };
         }

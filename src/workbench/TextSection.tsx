@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { flushSync } from 'react-dom';
 import { Pop } from '../kit/layer';
 import { Icon } from '../kit/controls';
@@ -69,7 +69,12 @@ export function TextSection({
     composing = useRef(false),
     deferred = useRef<string | null>(null),
     // 外面的文字覆盖输入框时，正在输入的话光标留在原处，不跳到最后（#19）
-    keepSelection = useRef<[number, number] | null>(null);
+    keepSelection = useRef<[number, number] | null>(null),
+    scrollerRef = useRef<HTMLElement | null>(null),
+    borderYRef = useRef<number | null>(null),
+    hoverRaf = useRef(0),
+    hoverPoint = useRef<{ x: number; y: number } | null>(null);
+  const [caretPos, setCaretPos] = useState<[number, number] | null>(null);
   save.current = onSave;
   const menu = useRef({ onMenuInsert, onMenuRandom, onEditRandom });
   menu.current = { onMenuInsert, onMenuRandom, onEditRandom };
@@ -171,30 +176,43 @@ export function TextSection({
       commitRef.current();
     };
   }, []);
-  useLayoutEffect(() => {
+  const resizeArea = () => {
     const node = area.current;
     if (!node) return;
-    const resize = () => {
-      // 量高度时先把框缩回 auto，外面的滚动区域会因为内容变短被浏览器夹回去（长文本在底部编辑时跳回顶部，#8），量完把它的位置放回去
-      let scroller = node.parentElement;
+    // 缓存滚动容器和边框厚度，避免每次按键向上遍历祖先调用 getComputedStyle
+    let scroller = scrollerRef.current;
+    if (!scroller || !scroller.isConnected) {
+      scroller = node.parentElement;
       while (scroller && !/(auto|scroll)/.test(getComputedStyle(scroller).overflowY))
         scroller = scroller.parentElement;
-      const top = scroller?.scrollTop ?? 0;
-      node.style.height = 'auto';
-      node.style.height = `${node.scrollHeight + 2 * parseFloat(getComputedStyle(node).borderTopWidth)}px`;
-      if (scroller && scroller.scrollTop !== top) scroller.scrollTop = top;
-    };
-    resize();
+      scrollerRef.current = scroller;
+    }
+    if (borderYRef.current === null)
+      borderYRef.current = 2 * (parseFloat(getComputedStyle(node).borderTopWidth) || 0);
+    const top = scroller?.scrollTop ?? 0;
+    node.style.height = 'auto';
+    node.style.height = `${node.scrollHeight + borderYRef.current}px`;
+    if (scroller && scroller.scrollTop !== top) scroller.scrollTop = top;
+  };
+  useLayoutEffect(() => {
+    resizeArea();
+  }, [value]);
+  useEffect(() => {
+    const node = area.current;
+    if (!node) return;
     let width = node.clientWidth;
     const observer = new ResizeObserver(() => {
       if (node.clientWidth !== width) {
         width = node.clientWidth;
-        resize();
+        resizeArea();
       }
     });
     observer.observe(node);
-    return () => observer.disconnect();
-  }, [value]);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(hoverRaf.current);
+    };
+  }, []);
   const change = (next: string, position: number) => {
     setValue(next);
     setCursor(position);
@@ -253,18 +271,24 @@ export function TextSection({
     });
   };
   // 随机块（__画师池*2__）：池子不在、条目不够、写错时，和括号不配对一样写在下面
-  const lineOf = (i: number) => value.slice(0, i).split('\n').length;
-  const errors = [
+  const { errors, marks, dupList, removable } = useMemo(() => {
+    const lineOf = (i: number) => value.slice(0, i).split('\n').length;
+    const nextErrors = [
       ...textErrors(value),
       ...randomMarkers(value).flatMap((m) => {
         const note = randomSyntaxNote(m[0], pools, negative);
         return note ? [{ at: m.index!, msg: `第 ${lineOf(m.index!)} 行：${note}` }] : [];
       }),
-    ].sort((a, b) => a.at - b.at),
-    marks = textMarks(value),
-    // 重复的 Tag（2.24，#21）：写在和语法检查同一个位置，有语法问题时先写语法问题
-    dupList = errors.length ? [] : textDuplicates(value),
-    removable = dupList.filter((d) => d.removable).length;
+    ].sort((a, b) => a.at - b.at);
+    const nextMarks = textMarks(value);
+    const nextDupList = nextErrors.length ? [] : textDuplicates(value);
+    return {
+      errors: nextErrors,
+      marks: nextMarks,
+      dupList: nextDupList,
+      removable: nextDupList.filter((d) => d.removable).length,
+    };
+  }, [value, pools, negative]);
   /** 去掉重复的：整段换成去掉以后的文字，走文字框自己的输入，Ctrl Z 能撤回 */
   const dedupe = () => {
     const node = area.current;
@@ -337,7 +361,13 @@ export function TextSection({
     const found = await invokeUI('dictionary.lookup', { tags: [core] });
     setDictionary((previous) => new Map(previous).set(core, found.items[0] || {}));
   };
-  const position = caret.current?.getBoundingClientRect();
+  useLayoutEffect(() => {
+    if (!suggest || !items.length) return;
+    const rect = caret.current?.getBoundingClientRect();
+    if (!rect) return;
+    const next: [number, number] = [rect.left, rect.bottom + 4];
+    setCaretPos((prev) => (prev && prev[0] === next[0] && prev[1] === next[1] ? prev : next));
+  }, [suggest, items.length, cursor, value]);
   return (
     <>
       <div className="tx-wrap" data-wb-scope={scope}>
@@ -384,36 +414,44 @@ export function TextSection({
             commitRef.current();
             setSuggest(false);
           }}
-          onMouseLeave={() => setTip('')}
+          onMouseLeave={() => {
+            cancelAnimationFrame(hoverRaf.current);
+            hoverRaf.current = 0;
+            hoverPoint.current = null;
+            setTip('');
+          }}
           onMouseMove={(event) => {
-            const hit = [
-              ...(mirror.current?.querySelectorAll<HTMLElement>('[data-text-tag], [data-rnd]') ||
-                []),
-            ].find((node) =>
-              [...node.getClientRects()].some(
-                (r) =>
-                  event.clientX >= r.left &&
-                  event.clientX <= r.right &&
-                  event.clientY >= r.top &&
-                  event.clientY <= r.bottom,
-              ),
-            );
-            if (hit?.dataset.rnd) {
-              setTip(randomTip(hit.dataset.rnd));
-              return;
-            }
-            const core = hit?.dataset.textTag;
-            if (!core) {
-              setTip('');
-              return;
-            }
-            const known = tags.find((t) => t.tag === core) || dictionary.get(core);
-            setTip(
-              known?.category
-                ? `${known.translation || '暂无译文'} · ${categoryLabel(known.category)}`
-                : '不在词典中',
-            );
-            void lookup(core);
+            hoverPoint.current = { x: event.clientX, y: event.clientY };
+            if (hoverRaf.current) return;
+            hoverRaf.current = requestAnimationFrame(() => {
+              hoverRaf.current = 0;
+              const pt = hoverPoint.current;
+              if (!pt) return;
+              const hit = [
+                ...(mirror.current?.querySelectorAll<HTMLElement>('[data-text-tag], [data-rnd]') ||
+                  []),
+              ].find((node) =>
+                [...node.getClientRects()].some(
+                  (r) => pt.x >= r.left && pt.x <= r.right && pt.y >= r.top && pt.y <= r.bottom,
+                ),
+              );
+              if (hit?.dataset.rnd) {
+                setTip(randomTip(hit.dataset.rnd));
+                return;
+              }
+              const core = hit?.dataset.textTag;
+              if (!core) {
+                setTip('');
+                return;
+              }
+              const known = tags.find((t) => t.tag === core) || dictionary.get(core);
+              setTip(
+                known?.category
+                  ? `${known.translation || '暂无译文'} · ${categoryLabel(known.category)}`
+                  : '不在词典中',
+              );
+              void lookup(core);
+            });
           }}
           onKeyDown={(event) => {
             if (event.nativeEvent.isComposing) return;
@@ -464,12 +502,12 @@ export function TextSection({
       <Pop
         open={suggest && !!items.length}
         onClose={() => setSuggest(false)}
-        point={position ? [position.left, position.bottom + 4] : undefined}
+        point={caretPos ?? undefined}
         anchor={area}
         className="menu complete"
         style={{ minWidth: 'var(--complete-min-w)' }}
         passive
-        deps={[items.length, position?.left, position?.bottom]}
+        deps={[items.length, caretPos?.[0], caretPos?.[1]]}
       >
         {items.map((item, i) => (
           <div

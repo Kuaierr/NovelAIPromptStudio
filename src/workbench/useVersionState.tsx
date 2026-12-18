@@ -9,13 +9,13 @@ import { versionDiff } from '../lib/versionDiff';
 import { createVersionDifferenceCache } from '../lib/versionDifferenceCache';
 import { useVersionList, versionLists } from '../state/versions';
 import type { CommandTab } from '../shared/commands';
-import type { ImageOperation, WorkOrigin, WorkVersion } from '../shared/generation';
+import type { GenerationJob, ImageOperation, WorkOrigin, WorkVersion } from '../shared/generation';
 import { useSharedTrash } from '../shell/SharedTrash';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { originGone, originMenu, trashImage } from './original';
 import { openCompare } from './Compare';
 import { openPick } from './Pick';
-import { applyRedrawPrompt, isRedraw, promptOf } from './versionHelpers';
+import { applyRedrawPrompt, isRedraw, promptOf, seedVersionMedia } from './versionHelpers';
 import { applyRandom } from './RandomBlock';
 import { nsfwMenu } from '../kit/blur';
 import { imageFileMenu } from '../kit/imageFiles';
@@ -46,6 +46,71 @@ export type PeekImage = {
   /** 卡片贴在版本栏右边、顶边对齐这张缩略图 */
   at: [number, number];
 };
+export type PeekState = {
+  key: string;
+  v: WorkVersion;
+  title: string;
+  against: string;
+  img?: PeekImage;
+};
+export type PeekStore = {
+  get: () => PeekState | null;
+  set: (next: PeekState | null) => void;
+  subscribe: (listener: () => void) => () => void;
+};
+function createPeekStore(): PeekStore {
+  let current: PeekState | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set: (next) => {
+      if (current === next) return;
+      if (
+        current &&
+        next &&
+        current.key === next.key &&
+        current.title === next.title &&
+        current.against === next.against &&
+        current.v === next.v &&
+        current.img?.id === next.img?.id &&
+        current.img?.at[0] === next.img?.at[0] &&
+        current.img?.at[1] === next.img?.at[1]
+      )
+        return;
+      current = next;
+      for (const fn of listeners) fn();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+function sameTabJobs(a: GenerationJob[], b: GenerationJob[]) {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i],
+      y = b[i];
+    if (
+      x !== y &&
+      (x.id !== y.id ||
+        x.state !== y.state ||
+        x.completed !== y.completed ||
+        x.count !== y.count ||
+        x.progress !== y.progress ||
+        x.deferred !== y.deferred ||
+        x.versionId !== y.versionId ||
+        x.parentId !== y.parentId ||
+        x.branchId !== y.branchId ||
+        x.summary !== y.summary)
+    )
+      return false;
+  }
+  return true;
+}
 // 每一版的缩略图收没收起来，按版本记住（11-01）
 const FOLD_KEY = 'nps:version-folded';
 // 目录树里每个分支目录夹的折叠状态，按目录起点版本记住
@@ -88,7 +153,7 @@ export function useVersionState({
   tab: CommandTab;
   before?: () => Promise<void>;
 }) {
-  const state = useGeneration();
+  const jobs = useGenerationSelector((s) => s.jobs.filter((j) => j.tabId === tab.id), sameTabJobs);
   const notify = useNotifications();
   const [dialog, ask] = useAsk();
   const [sharedDialog, askShared] = useSharedTrash();
@@ -116,17 +181,16 @@ export function useVersionState({
     if (fetched) previous.current = { ...fetched, tab: tab.id };
   }, [fetched, tab.id]);
   const { versions, origin, derived } = loaded;
+  useMemo(() => {
+    seedVersionMedia(versions);
+  }, [versions]);
   const stale = loaded.tab !== tab.id;
   const [open, setOpen] = useState<string[]>([]);
   const [filterMode, setFilterMode] = useState<VersionFilterMode>('all');
   const [refresh, setRefresh] = useState(0);
-  const [peek, setPeek] = useState<{
-    key: string;
-    v: WorkVersion;
-    title: string;
-    against: string;
-    img?: PeekImage;
-  } | null>(null);
+  const peekStoreRef = useRef<PeekStore | null>(null);
+  if (!peekStoreRef.current) peekStoreRef.current = createPeekStore();
+  const peekStore = peekStoreRef.current;
   const [folded, setFolded] = useState(() => readIdSet(FOLD_KEY));
   const saveFolded = (next: Set<string>) => {
     setFolded(next);
@@ -194,8 +258,8 @@ export function useVersionState({
   const byId = (id: string | null) => tree.byId.get(id || '');
   const busyTree = useMemo(() => {
     const busy = new Set<string>();
-    for (const job of state.jobs) {
-      if (job.tabId !== tab.id || !['generating', 'queued'].includes(job.state)) continue;
+    for (const job of jobs) {
+      if (!['generating', 'queued'].includes(job.state)) continue;
       for (const start of [job.versionId, job.parentId]) {
         let id: string | null | undefined = start;
         while (id && !busy.has(id)) {
@@ -205,7 +269,7 @@ export function useVersionState({
       }
     }
     return busy;
-  }, [tree, state.jobs, tab.id]);
+  }, [tree, jobs]);
   // 原图移入回收站或从作品里去掉以后，第一行是"起点"（1.5.1）；分支首个固定底图是"分支底图"
   const name = (v: WorkVersion) =>
     v.isStart || originGone(v)
@@ -315,20 +379,20 @@ export function useVersionState({
   const hover = (key: string, v: WorkVersion, title: string) => {
     clearTimeout(peekTimer.current);
     const against = byId(v.parentId) ? name(byId(v.parentId)!) : name(v);
-    if (peek) return setPeek({ key, v, title, against });
-    peekTimer.current = window.setTimeout(() => setPeek({ key, v, title, against }), 400);
+    if (peekStore.get()) return peekStore.set({ key, v, title, against });
+    peekTimer.current = window.setTimeout(() => peekStore.set({ key, v, title, against }), 400);
   };
   /** 停在缩略图上：看大图。比版本对比快一点；已经有卡片开着时立刻换 */
   const hoverImg = (key: string, v: WorkVersion, img: PeekImage) => {
     clearTimeout(peekTimer.current);
     const against = byId(v.parentId) ? name(byId(v.parentId)!) : name(v);
     const next = { key, v, title: img.label, against, img };
-    if (peek) return setPeek(next);
-    peekTimer.current = window.setTimeout(() => setPeek(next), 250);
+    if (peekStore.get()) return peekStore.set(next);
+    peekTimer.current = window.setTimeout(() => peekStore.set(next), 250);
   };
   const unhover = () => {
     clearTimeout(peekTimer.current);
-    peekTimer.current = window.setTimeout(() => setPeek(null), 120);
+    peekTimer.current = window.setTimeout(() => peekStore.set(null), 120);
   };
   const peekProps = (key: string, v: WorkVersion | null, title: string) =>
     v?.parentId
@@ -348,12 +412,11 @@ export function useVersionState({
     return new Set(first ? subtree(first).map((x) => x.id) : []);
   };
   const branchBusy = (v: WorkVersion) => {
-    const tree = branchTree(v);
-    return state.jobs.some(
+    const branchSet = branchTree(v);
+    return jobs.some(
       (j) =>
-        j.tabId === tab.id &&
         ['generating', 'queued'].includes(j.state) &&
-        (tree.has(j.versionId || '') || tree.has(j.parentId || '')),
+        (branchSet.has(j.versionId || '') || branchSet.has(j.parentId || '')),
     );
   };
   // 删除分支 / 删除这一版（2.23）：都是删掉一棵子树，图进回收站；不止一版时先确认，通知里可以撤销。
@@ -418,11 +481,9 @@ export function useVersionState({
   };
   const treeBusy = (v: WorkVersion) => busyTree.has(v.id);
   const ownBusy = (v: WorkVersion) =>
-    state.jobs.some(
+    jobs.some(
       (j) =>
-        j.tabId === tab.id &&
-        ['generating', 'queued'].includes(j.state) &&
-        (j.versionId === v.id || j.parentId === v.id),
+        ['generating', 'queued'].includes(j.state) && (j.versionId === v.id || j.parentId === v.id),
     );
   // row：版本行上的菜单多一项"从此版本新建分支"和"删除这一版"（原图、起点和分支底图不可单删）；分叉行和分支名提供切换与删除分支
   const renameMenu = (
@@ -514,7 +575,7 @@ export function useVersionState({
     e.preventDefault();
     e.stopPropagation();
     clearTimeout(peekTimer.current);
-    setPeek(null);
+    peekStore.set(null);
     setMenu({ at: [e.clientX, e.clientY], items: items() });
   };
   // 舞台上现在这张：右键别的缩略图可以和它对比（1.8.1）
@@ -600,48 +661,57 @@ export function useVersionState({
   ];
   // 生成中：一版一张张出来，正在生成的格子是实底加墨色细条，排队的是虚线框；失败的格子是绛红色的叉
   // 1.8.6 起同一个标签页能排好几份（2.46）：每份各自显示，排在它基于的那一版下面或另起一行
-  const jobs = state.jobs.filter((j) => j.tabId === tab.id);
-  const live = jobs.filter((j) => ['queued', 'generating'].includes(j.state));
-  const active = (live.length ? live : jobs.at(-1)?.state === 'failed' ? [jobs.at(-1)!] : []).map(
-    (j) => {
-      const targetBranchId = j.branchId || activeBranch?.branchId;
-      const key = opMergeKey(j.operationDetails);
-      const mergeMatch = key
-        ? versions.find((v) => v.branchId === targetBranchId && opMergeKey(v.operation) === key)
-        : undefined;
-      const parentVer = byId(j.parentId);
-      const samePrompt =
-        !j.operation &&
-        !!parentVer &&
-        !parentVer.isStart &&
-        !parentVer.isBranchBase &&
-        parentVer.branchId === targetBranchId &&
-        versionDiff(parentVer.project, j.project).empty;
-      const targetVersionId =
-        j.versionId || mergeMatch?.id || (samePrompt ? j.parentId : undefined);
-      return {
-        job: j,
-        appending: !!mergeMatch || samePrompt,
-        targetVersionId,
-        targetBranchId,
-      };
-    },
+  const live = useMemo(
+    () => jobs.filter((j) => ['queued', 'generating'].includes(j.state)),
+    [jobs],
+  );
+  const active = useMemo(
+    () =>
+      (live.length ? live : jobs.at(-1)?.state === 'failed' ? [jobs.at(-1)!] : []).map((j) => {
+        const targetBranchId = j.branchId || activeBranch?.branchId;
+        const key = opMergeKey(j.operationDetails);
+        const mergeMatch = key
+          ? versions.find((v) => v.branchId === targetBranchId && opMergeKey(v.operation) === key)
+          : undefined;
+        const parentVer = tree.byId.get(j.parentId || '');
+        const samePrompt =
+          !j.operation &&
+          !!parentVer &&
+          !parentVer.isStart &&
+          !parentVer.isBranchBase &&
+          parentVer.branchId === targetBranchId &&
+          versionDiff(parentVer.project, j.project).empty;
+        const targetVersionId =
+          j.versionId || mergeMatch?.id || (samePrompt ? j.parentId : undefined);
+        return {
+          job: j,
+          appending: !!mergeMatch || samePrompt,
+          targetVersionId,
+          targetBranchId,
+        };
+      }),
+    [live, jobs, activeBranch?.branchId, versions, tree],
   );
   const job = active[0]?.job;
   const appending = active[0]?.appending;
   // 草稿已经排进队列（和某一份一样）时不再显示"未生成"那一行
-  const draftQueued =
-    !!tab.project && live.some((j) => !j.operation && versionDiff(j.project, tab.project!).empty);
-  const pending = jobs.filter((j) => j.state === 'pending');
-  const draft = !stale && current && tab.project ? versionDiff(current.project, tab.project) : null;
+  const draftQueued = useMemo(
+    () =>
+      !!tab.project && live.some((j) => !j.operation && versionDiff(j.project, tab.project!).empty),
+    [tab.project, live],
+  );
+  const pending = useMemo(() => jobs.filter((j) => j.state === 'pending'), [jobs]);
+  const draft = useMemo(
+    () => (!stale && current && tab.project ? versionDiff(current.project, tab.project) : null),
+    [stale, current, tab.project],
+  );
   const rowW = (rz.width || ms('--versions-w')) - 32;
+  const ratioMin = ms('--thumb-ratio-min') || 0.5;
+  const ratioMax = ms('--thumb-ratio-max') || 2.5;
   const ratio = (v: WorkVersion) =>
     Math.max(
-      ms('--thumb-ratio-min') || 0.5,
-      Math.min(
-        ms('--thumb-ratio-max') || 2.5,
-        (v.project.metadata.width || 832) / (v.project.metadata.height || 1216),
-      ),
+      ratioMin,
+      Math.min(ratioMax, (v.project.metadata.width || 832) / (v.project.metadata.height || 1216)),
     );
   return {
     ratio,
@@ -695,8 +765,7 @@ export function useVersionState({
     rz,
     scroll,
     peekTimer,
-    setPeek,
-    peek,
+    peekStore,
     menu,
     unhover,
     setMenu,

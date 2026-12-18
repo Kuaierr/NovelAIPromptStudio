@@ -16,7 +16,7 @@ import {
 import { fitGenerationSize } from '../shared/generationSize';
 import { minPositionCharacters } from '../shared/positions';
 import type { ImageProject } from '../shared/types';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { Drop, Row, modelName, same, samplerName, useEdit } from './parameterControls';
 import { PositionBoard } from './PositionBoard';
 
@@ -32,8 +32,10 @@ export function ParamsPane({
   const { setParams, dialog } = useEdit(tab, before);
   const [kept, setKept] = useState(false);
   // 中转站只挂了部分模型（doc/design.md 2.33）；读不到列表时是 null，不限制
-  const gen = useGeneration().settings;
-  const offered = gen.connection === 'relay' ? gen.relay?.models : null;
+  const offered = useGenerationSelector(
+    (s) => (s.settings.connection === 'relay' ? s.settings.relay?.models : null),
+    (a, b) => a === b || JSON.stringify(a) === JSON.stringify(b),
+  );
   const p = tab.project?.params;
   const b = base?.project.params || p;
   if (!p || !b) return <p className="help pnote">正在读取参数…</p>;

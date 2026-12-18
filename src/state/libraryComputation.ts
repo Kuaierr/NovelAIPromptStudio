@@ -1,6 +1,7 @@
 import { startTransition, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { detachedGalleryGroups, galleryViewGroups, sortGalleryGroups } from '../lib/gallery.js';
 import { galleryCollectionScope } from '../lib/galleryCollections.js';
+import { DEFAULT_GALLERY_FILTERS } from '../lib/galleryFilters.js';
 import { scheduleGalleryComputation } from '../lib/galleryTransition.js';
 import type { Collection, DetachedRecord, GalleryFilters, LibraryCard } from '../shared/types';
 import type { Grouping, LibraryGroup } from '../library/types';
@@ -40,18 +41,27 @@ export function useLibraryComputation({
   detached = [],
 }: Options) {
   const groupingWorkerRef = useRef<Worker | null>(null);
+  const groupingWorkerBusyRef = useRef(false);
   const groupingRequestRef = useRef(0);
+  useEffect(
+    () => () => {
+      groupingWorkerRef.current?.terminate();
+      groupingWorkerRef.current = null;
+      groupingWorkerBusyRef.current = false;
+    },
+    [],
+  );
   const generatedCollection = useMemo(
     () => ({
       id: '__generated__',
       name: '生成记录',
       kind: 'manual' as const,
       member_ids: projects.filter((p) => p.generated_work_id).map((p) => p.id),
-      filters: galleryFilters,
+      filters: DEFAULT_GALLERY_FILTERS,
       created_at: '',
       updated_at: '',
     }),
-    [projects, galleryFilters],
+    [projects],
   );
   const activeCollection =
     galleryView === 'all'
@@ -143,6 +153,7 @@ export function useLibraryComputation({
     if (deferredGalleryComputation.grouping.promptScope !== 'similar') {
       groupingWorkerRef.current?.terminate();
       groupingWorkerRef.current = null;
+      groupingWorkerBusyRef.current = false;
       setSimilarGroupingState((current) =>
         current.loading ? { ...current, loading: false } : current,
       );
@@ -151,7 +162,6 @@ export function useLibraryComputation({
 
     const requestId = groupingRequestRef.current + 1;
     groupingRequestRef.current = requestId;
-    groupingWorkerRef.current?.terminate();
     setSimilarGroupingState((current) => ({ ...current, loading: true }));
 
     const acceptGroups = (groups: LibraryGroup[]) => {
@@ -187,22 +197,34 @@ export function useLibraryComputation({
       return () => window.clearTimeout(timer);
     }
 
-    const worker = new Worker(new URL('../workers/galleryGrouping.worker.js', import.meta.url), {
-      type: 'module',
-    });
+    if (groupingWorkerRef.current && groupingWorkerBusyRef.current) {
+      groupingWorkerRef.current.terminate();
+      groupingWorkerRef.current = null;
+      groupingWorkerBusyRef.current = false;
+    }
+    const worker =
+      groupingWorkerRef.current ||
+      new Worker(new URL('../workers/galleryGrouping.worker.js', import.meta.url), {
+        type: 'module',
+      });
     groupingWorkerRef.current = worker;
+    groupingWorkerBusyRef.current = true;
     worker.onmessage = ({ data }) => {
+      groupingWorkerBusyRef.current = false;
       if (data?.id !== requestId) return;
       if (data.error) handleError(new Error(data.error));
       else acceptGroups(data.groups || []);
     };
-    worker.onerror = (event) =>
+    worker.onerror = (event) => {
+      groupingWorkerBusyRef.current = false;
+      if (groupingWorkerRef.current === worker) {
+        worker.terminate();
+        groupingWorkerRef.current = null;
+      }
       handleError(new Error(event.message || '图片库计算失败，请稍后重试'));
-    worker.postMessage(payload);
-    return () => {
-      worker.terminate();
-      if (groupingWorkerRef.current === worker) groupingWorkerRef.current = null;
     };
+    worker.postMessage(payload);
+    return undefined;
   }, [
     collectionScopedProjects,
     deferredGalleryComputation.filters,
@@ -250,16 +272,23 @@ export function useLibraryComputation({
   // so neither the whole grid nor its scroll position restarts for a few rows.
   const [galleryContentKey, setContentKey] = useState(resultKey);
   if (!galleryUpdating && galleryContentKey !== resultKey) setContentKey(resultKey);
-  const previewGroup =
-    visibleGroups.find((group) => group.id === previewGroupId) ||
-    visibleGroups.find((group) =>
-      group.members.some((project) => project.id === previewProjectId),
-    ) ||
-    null;
-  const preview =
-    previewGroup?.members.find((project) => project.id === previewProjectId) ||
-    previewGroup?.cover ||
-    null;
+  const previewGroup = useMemo(
+    () =>
+      (previewGroupId && visibleGroups.find((group) => group.id === previewGroupId)) ||
+      (previewProjectId &&
+        visibleGroups.find((group) =>
+          group.members.some((project) => project.id === previewProjectId),
+        )) ||
+      null,
+    [visibleGroups, previewGroupId, previewProjectId],
+  );
+  const preview = useMemo(
+    () =>
+      previewGroup?.members.find((project) => project.id === previewProjectId) ||
+      previewGroup?.cover ||
+      null,
+    [previewGroup, previewProjectId],
+  );
 
   return {
     activeCollection,

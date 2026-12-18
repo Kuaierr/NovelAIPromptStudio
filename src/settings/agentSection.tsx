@@ -4,7 +4,7 @@ import { useNotifications } from '../kit/toast';
 import { writeClipboardText } from '../lib/clipboard';
 import { invokeUI } from '../lib/commands';
 import type { AgentMcp, AgentMcpTarget, AgentSkills } from '../shared/commands';
-import { useGeneration } from '../state/generation';
+import { useGenerationSelector } from '../state/generation';
 import { GenerationPreferences } from './accountSection';
 import { Row, SetPage, errorText } from './parts';
 import { Fail } from './sectionShared';
@@ -34,7 +34,7 @@ const MCP_TARGETS: Record<AgentMcpTarget, string> = {
 
 export function Agent() {
   const notify = useNotifications();
-  const queueControl = !!useGeneration().settings.agentQueueControl;
+  const queueControl = useGenerationSelector((s) => !!s.settings.agentQueueControl);
   const [setup, setSetup] = useState<AgentSetup | null>(null);
   const [installedNow, setInstalledNow] = useState(false);
   const [version, setVersion] = useState('');

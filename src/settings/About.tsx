@@ -51,14 +51,8 @@ const LICENSES = [
   ['DanbooruSearchOnline', dictionaryLicense],
 ];
 export const ISSUES = 'https://github.com/LBEILC/NovelAIPromptStudio/issues/new';
-// 打开更新日志（macOS"帮助"菜单、新功能卡片最后一页）：发出时关于页可能还没显示（藏着的页面收不到事件），
-// 先记下来，关于页显示时再打开
-const OPEN_CHANGELOG = 'studio:open-changelog';
-let wantChangelog = false;
-export const openChangelog = () => {
-  wantChangelog = true;
-  dispatchEvent(new Event(OPEN_CHANGELOG));
-};
+import { OPEN_CHANGELOG, consumeChangelog, openChangelog } from '../lib/appEvents';
+export { openChangelog };
 
 /** 更新说明还没读到时的占位：和说明一样的轮廓（标题、两张卡片、几行），一道微光扫过 */
 function NotesLoading({ version }: { version?: string }) {
@@ -212,8 +206,7 @@ export function About({ onInstallUpdate }: { onInstallUpdate: () => Promise<unkn
   const [log, setLog] = useState<string | null>(null);
   useEffect(() => {
     const take = () => {
-      if (!wantChangelog || !CHANGELOG.length) return;
-      wantChangelog = false;
+      if (!CHANGELOG.length || !consumeChangelog()) return;
       setLog(CHANGELOG[0].version);
     };
     take();

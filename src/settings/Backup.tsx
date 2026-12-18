@@ -9,7 +9,8 @@ import type { BackupInfo } from '../shared/types';
 import { Col, Expand, Row, SetPage, Swap, bytes, errorText } from './parts';
 import { Fail } from './sectionShared';
 
-export const AFTER_RESTORE = 'nps.after-restore';
+import { AFTER_RESTORE } from '../lib/appEvents';
+export { AFTER_RESTORE };
 const n = (v: number) => v.toLocaleString('en-US');
 const when = (iso: string) =>
   new Date(iso).toLocaleString(undefined, {

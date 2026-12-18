@@ -1,6 +1,6 @@
 import type { ComponentProps } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ZipImport } from '../gallery/ZipImport';
+import type { ZipImport } from '../gallery/ZipImport';
 import { useWin } from '../kit/layer';
 import type { MenuEntry } from '../kit/menu';
 import { useSwap } from '../kit/motion';
@@ -14,10 +14,13 @@ import { normalizePromptStructure, syncProjectPromptMetadata } from '../lib/prom
 import { activeWorkbenchTab } from '../lib/workbenchSession.js';
 import type { DroppedFiles } from '../shared/ipc';
 import type { DetachedRecord, GalleryFilters, ImageProject } from '../shared/types';
-import { AFTER_RESTORE } from '../settings/Backup';
-import { ONBOARDING_REPLAY, replayOnboarding } from '../shell/Onboarding';
+import {
+  AFTER_RESTORE,
+  ONBOARDING_REPLAY,
+  openChangelog,
+  replayOnboarding,
+} from '../lib/appEvents';
 import { newsSince } from './changelog';
-import { openChangelog } from '../settings/About';
 import { useAppearance } from '../state/appearance';
 import { useLibraryState } from '../state/library';
 import { useLibraryCacheProgress } from '../state/libraryCacheProgress';

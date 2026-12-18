@@ -10,7 +10,7 @@ import { loadBlurSettings } from './state/blur';
 import '../design/tokens.css';
 import './fonts.css';
 import 'virtual:misans.css';
-import 'remixicon/fonts/remixicon.css';
+import 'virtual:remixicon.css';
 // 界面的样式（035 起以产品为准）：顺序和原来的交互原型一样，后面的覆盖前面的
 import './styles/01-base.css';
 import './styles/02-components.css';
